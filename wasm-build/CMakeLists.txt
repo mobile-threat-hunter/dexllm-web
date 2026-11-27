@@ -16,6 +16,16 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# -Os on EVERY object, whatever CMAKE_BUILD_TYPE says (a later -O flag wins,
+# so this overrides Release's -O3). Measured in Chrome 139, 2026-11-28: the
+# first big-class decompile triggers V8's wasm tier-up, and TurboFan's
+# background compile is what spikes the CPU across every core. -Os gives
+# TurboFan ~40% less code to optimize than -O3, and -Os + wasm exceptions
+# decompiles as fast as the old -O3 + JS exceptions build or faster (Os 34.6s
+# vs O3 37.2s vs O3-js 58.3s over four corpora, outputs byte-identical). -Oz
+# is smaller still but 22% slower to decompile.
+add_compile_options(-Os)
+
 if(NOT DEFINED DEXLLM_ROOT)
     message(FATAL_ERROR "Pass -DDEXLLM_ROOT=/abs/path/to/dexllm")
 endif()
@@ -31,17 +41,26 @@ add_subdirectory("${DEXKIT_CORE_ROOT}/Core" dexkit_core_build EXCLUDE_FROM_ALL)
 # C++ exceptions must be enabled on EVERY object file that touches a try/catch
 # OR a throw site. Otherwise emscripten compiles those translation units with
 # the default "no exceptions" mode, where try/catch becomes a no-op and a
-# thrown std::exception escapes as an unrecoverable wasm trap. The native
+# thrown std::exception escapes as an unrecoverable wasm trap.
+#
+# Native wasm exception handling (-fwasm-exceptions), not emscripten's JS-based
+# -fexceptions: the JS mode routes every call that may throw through an
+# `invoke_*` JS trampoline, which made decompiles ~40% slower and gave V8 more
+# code to tier up. A C++ exception now reaches JS as a WebAssembly.Exception
+# (not a CppException with excPtr); getExceptionMessage() takes the object as
+# is — see describeError in worker.js / index.html / mcp/engine.mjs. Needs
+# Chrome 95+, Firefox 100+, Safari 15.2+, Node 17+. Every object must use the
+# SAME mode; mixing the two does not link. The native
 # python build uses libstdc++ which throws normally, so the dexllm-internal
 # guards (3× try/catch wrapping std::stoi calls) work there; under wasm
-# without -fexceptions, the catches silently miss and a "stoi: no conversion"
+# without exception support, the catches silently miss and a "stoi: no conversion"
 # from a stray "vN" register name on a complex class (e.g. La2dp/Vol/ALauncher;)
 # propagates all the way to the JS binding as a CppException.
 # Apply to the vendored static lib too — its slicer throws SLICER_CHECK errors
 # as std::runtime_error that dexllm catches in the binding.
 foreach(tgt dexkit_static)
   if(TARGET ${tgt})
-    target_compile_options(${tgt} PRIVATE -fexceptions)
+    target_compile_options(${tgt} PRIVATE -fwasm-exceptions)
   endif()
 endforeach()
 
@@ -51,7 +70,7 @@ endforeach()
 # dexkit_dad. One target keeps it out of two archives.
 add_library(dexkit_mutf8 STATIC "${DEXLLM_ROOT}/native/dad_cpp/mutf8.cpp")
 target_include_directories(dexkit_mutf8 PUBLIC "${DEXLLM_ROOT}/native/dad_cpp/include")
-target_compile_options(dexkit_mutf8 PRIVATE -fexceptions)
+target_compile_options(dexkit_mutf8 PRIVATE -fwasm-exceptions)
 
 # dexkit_ext — same source list as DEXLLM_ROOT/CMakeLists.txt
 add_library(dexkit_ext STATIC
@@ -72,7 +91,7 @@ target_include_directories(dexkit_ext PUBLIC
 # directory through dexkit_dad to every dad_cpp TU.
 target_include_directories(dexkit_ext PRIVATE "${DEXKIT_CORE_ROOT}/Core/dexkit")
 target_link_libraries(dexkit_ext PUBLIC dexkit_static dexkit_mutf8)
-target_compile_options(dexkit_ext PRIVATE -fexceptions)
+target_compile_options(dexkit_ext PRIVATE -fwasm-exceptions)
 
 # web_engine — the IoC / content-provider / capability ports, vendored from
 # dexllm c3ec1a1 (see vendor/include/web_analysis.h). dexllm 4b085d8 dropped
@@ -88,7 +107,7 @@ target_include_directories(web_engine PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/include"
 )
 target_link_libraries(web_engine PUBLIC dexkit_ext)
-target_compile_options(web_engine PRIVATE -fexceptions)
+target_compile_options(web_engine PRIVATE -fwasm-exceptions)
 
 # dexkit_dad — same source list as DEXLLM_ROOT/CMakeLists.txt
 add_library(dexkit_dad STATIC
@@ -113,23 +132,24 @@ target_include_directories(dexkit_dad PUBLIC
     "${DEXLLM_ROOT}/native/dad_cpp/include"
 )
 target_link_libraries(dexkit_dad PUBLIC dexkit_ext dexkit_mutf8)
-target_compile_options(dexkit_dad PRIVATE -fexceptions)
+target_compile_options(dexkit_dad PRIVATE -fwasm-exceptions)
 
 # Embind binding (this file).
 add_executable(dexllm wasm_module.cpp)
 target_link_libraries(dexllm PRIVATE dexkit_ext dexkit_dad web_engine)
 
 # Single-threaded, ES module, modularised, growable memory, zlib for apk
-# central-directory deflate, exceptions for the slicer's SLICER_CHECK throws.
+# central-directory deflate, wasm exceptions for the slicer's SLICER_CHECK
+# throws. -Os at link too (it sets the wasm-opt level).
 target_compile_options(dexllm PRIVATE
-    -fexceptions
-    -O3
+    -fwasm-exceptions
+    -Os
     -Wno-narrowing
 )
 target_link_options(dexllm PRIVATE
     -lembind
-    -fexceptions
-    -O3
+    -fwasm-exceptions
+    -Os
     "SHELL:-s MODULARIZE=1"
     "SHELL:-s EXPORT_NAME=createDexllm"
     "SHELL:-s EXPORTED_RUNTIME_METHODS=['FS','getExceptionMessage']"

@@ -24,7 +24,7 @@ for (const [label, path] of TESTS) {
   let dk;
   try { dk = new m.WasmDexKit("/input.bin"); }
   catch (e) {
-    const msg = (typeof e === "number" && m.getExceptionMessage) ? m.getExceptionMessage(e) : e;
+    const msg = ((typeof e === "number" || e instanceof WebAssembly.Exception) && m.getExceptionMessage) ? m.getExceptionMessage(e) : e;
     console.log("  LOAD FAILED:", msg); failures++; continue;
   }
   console.log("  dexCount=", dk.dexCount());

@@ -14,7 +14,7 @@
      derive from it (three hand-synced ?v= sites drifted apart in the past —
      the -2 bump missed the script src and shipped a mismatched pair). -->
 <script>
-window.__DEXLLM_BUILD = "f284dbf-1";
+window.__DEXLLM_BUILD = "f284dbf-2";
 // Kick off the wasm fetch now, in parallel with the rest of this document and
 // dexllm.js. createDexllm's own fetch uses the same URL with credentials
 // "same-origin", which is exactly what as="fetch" + crossorigin (anonymous)
@@ -2065,9 +2065,14 @@ function describeError(err) {
   if (err == null) return "unknown error";
   if (typeof err === "string") return err;
   const ptr = (err && typeof err.excPtr === "number") ? err.excPtr : null;
-  if (ptr != null && Module && typeof Module.getExceptionMessage === "function") {
+  // -fwasm-exceptions builds hand JS a WebAssembly.Exception (no excPtr);
+  // getExceptionMessage takes that object itself instead of a pointer.
+  const wasmExc = typeof WebAssembly !== "undefined" && typeof WebAssembly.Exception === "function" &&
+    err instanceof WebAssembly.Exception;
+  const ref = ptr != null ? ptr : (wasmExc ? err : null);
+  if (ref != null && Module && typeof Module.getExceptionMessage === "function") {
     try {
-      const r = Module.getExceptionMessage(ptr);
+      const r = Module.getExceptionMessage(ref);
       if (Array.isArray(r)) {
         const msg = r.filter(Boolean).map(String).join(": ");
         if (msg) return msg;
@@ -2075,7 +2080,7 @@ function describeError(err) {
       if (typeof r === "string" && r) return r;
     } catch (_) { /* exception already freed — fall through to ptr label */ }
   }
-  if (ptr != null) return "wasm exception (excPtr=" + ptr + ")";
+  if (ref != null) return ptr != null ? "wasm exception (excPtr=" + ptr + ")" : "wasm exception";
   if (err.message) return String(err.message);
   if (err.name) return String(err.name);
   try { const s = JSON.stringify(err); if (s && s !== "{}") return s; } catch (_) {}
@@ -2169,6 +2174,8 @@ function hideDropLoading() { drop.classList.remove("loading"); }
 let loadGen = 0;
 
 async function loadFile(file) {
+  warmGen++;   // stop the previous corpus's warm-up; processCurrentDk starts a new one
+
   if (!Module) { alert("engine still loading…"); return; }
   const gen = ++loadGen;
   // History entries from the previous APK reference classes that aren't
@@ -2582,6 +2589,49 @@ async function processCurrentDk(label, loadMs, opts) {
   if (opts && opts.firstLoad) $("#search").focus();
   const permRun = ++permGen;
   setTimeout(() => analyzePerms(permRun), 30);
+  startWarmup();
+}
+
+// Idle wasm warm-up (see handleWarmup in worker.js for the why). Measured in
+// Chrome 139, first click on a 72k-char class, vs the previous -O3/JS-
+// exceptions build without warm-up (medians of 3): 4 cores — background
+// compile CPU ~1,000 → ~75 ms, decompile ~1,100 → ~110 ms; 32 cores — peak
+// 424% → ~155%, compile CPU 700 → ~100 ms. The warm-up's own tier-up peaks
+// around 140% on 4 cores, spread over ~5 s after the load. Budget = worker time
+// spent in warm-up slices; slices are spaced so tier-up jobs spread out
+// instead of landing at once. It waits for the load-time scans (+1.5 s), yields
+// whenever any other worker call is in flight (a click waits behind at most
+// one slice), and restarts for every load / dump (a new corpus is a new dk).
+// When the renderer already holds the optimized module (a same-session
+// reload), the slices cost only the worker's own ~1 s of decompiles. Chrome
+// 139 did NOT reuse its on-disk wasm code cache across browser restarts in
+// testing (fixed origin, ETag or immutable caching alike), so every new
+// session pays the tier-up once — here, instead of on a click.
+const WARMUP_BUDGET_MS = 1000, WARMUP_SLICE_MS = 25, WARMUP_GAP_MS = 120, WARMUP_QUIET_MS = 1500;
+// Give up if the gates never open (a dead worker leaves _pending non-empty).
+const WARMUP_GIVE_UP_MS = 60000;
+let warmGen = 0;
+function startWarmup() {
+  const gen = ++warmGen;
+  const started = performance.now();
+  let spent = 0, quietSince = 0;
+  const tick = async () => {
+    if (gen !== warmGen || spent >= WARMUP_BUDGET_MS || performance.now() - started > WARMUP_GIVE_UP_MS) return;
+    if (iocPending || permPending || _pending.size) { quietSince = 0; setTimeout(tick, WARMUP_GAP_MS); return; }
+    // Then let the load's own tier-up drain first: overlapping it lifted the
+    // load-phase peak to ~223% on 4 cores; 1.5 s of quiet brings it to ~173%
+    // (the old build's load peaked ~200%) with the same first-click result.
+    if (!quietSince) quietSince = performance.now();
+    if (performance.now() - quietSince < WARMUP_QUIET_MS) { setTimeout(tick, WARMUP_GAP_MS); return; }
+    const t0 = performance.now();
+    let r;
+    try { r = await wcall({ type: "warmup", sliceMs: WARMUP_SLICE_MS }); }
+    catch (_) { return; }                      // worker reset mid-call — the next load restarts it
+    if (!r || !r.n) return;                    // nothing to warm (no corpus / no methods)
+    spent += performance.now() - t0;
+    setTimeout(tick, WARMUP_GAP_MS);
+  };
+  setTimeout(tick, WARMUP_GAP_MS);
 }
 
 // Map verifyReport + per-dex class counts into the per-dex tab model.

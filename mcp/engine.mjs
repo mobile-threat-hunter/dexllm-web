@@ -42,10 +42,15 @@ export function describeError(err) {
   if (err == null) return "unknown error";
   if (typeof err === "string") return err;
   const ptr = (err && typeof err.excPtr === "number") ? err.excPtr : null;
-  if (ptr != null) {
+  // -fwasm-exceptions builds hand JS a WebAssembly.Exception (no excPtr);
+  // getExceptionMessage takes that object itself instead of a pointer.
+  const wasmExc = typeof WebAssembly !== "undefined" && typeof WebAssembly.Exception === "function" &&
+    err instanceof WebAssembly.Exception;
+  const ref = ptr != null ? ptr : (wasmExc ? err : null);
+  if (ref != null) {
     if (Module && typeof Module.getExceptionMessage === "function") {
       try {
-        const r = Module.getExceptionMessage(ptr);
+        const r = Module.getExceptionMessage(ref);
         if (Array.isArray(r)) {
           const msg = r.filter(Boolean).map(String).join(": ");
           if (msg) return msg;
@@ -53,7 +58,7 @@ export function describeError(err) {
         if (typeof r === "string" && r) return r;
       } catch (_) {}
     }
-    return "wasm exception (excPtr=" + ptr + ")";
+    return ptr != null ? "wasm exception (excPtr=" + ptr + ")" : "wasm exception";
   }
   if (err.message) return String(err.message);
   if (err.name) return String(err.name);

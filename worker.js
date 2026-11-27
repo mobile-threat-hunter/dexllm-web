@@ -11,6 +11,7 @@
 //                  { id, type: "addDump",  bytes: Uint8Array, label: string, vfs: string }
 //                  { id, type: "decompile", cls: string, sourceIdx: number /*-1 = aggregated dk*/ }
 //                  { id, type: "extractIocs", sourceIdx: number, isolatedKey }
+//                  { id, type: "warmup", sliceMs: number }   (idle tier-up warm-up)
 //                  { id, type: "reset" }
 //   worker → main: { id, ok: true,  result?: any }
 //                  { id, ok: false, error: string }
@@ -70,10 +71,15 @@ function describeError(err) {
   // emscripten CppException: { excPtr: number }. Translate via Module if
   // it's available; otherwise fall through to a human-readable pointer note.
   const ptr = (err && typeof err.excPtr === "number") ? err.excPtr : null;
-  if (ptr != null) {
+  // -fwasm-exceptions builds hand JS a WebAssembly.Exception (no excPtr);
+  // getExceptionMessage takes that object itself instead of a pointer.
+  const wasmExc = typeof WebAssembly !== "undefined" && typeof WebAssembly.Exception === "function" &&
+    err instanceof WebAssembly.Exception;
+  const ref = ptr != null ? ptr : (wasmExc ? err : null);
+  if (ref != null) {
     if (Module && typeof Module.getExceptionMessage === "function") {
       try {
-        const r = Module.getExceptionMessage(ptr);
+        const r = Module.getExceptionMessage(ref);
         if (Array.isArray(r)) {
           const msg = r.filter(Boolean).map(String).join(": ");
           if (msg) return msg;
@@ -84,7 +90,7 @@ function describeError(err) {
       }
     }
     // Last-resort label so the user sees SOMETHING coherent, not raw JSON.
-    return "wasm exception (excPtr=" + ptr + ")";
+    return ptr != null ? "wasm exception (excPtr=" + ptr + ")" : "wasm exception";
   }
 
   if (err.message) return String(err.message);
@@ -185,6 +191,48 @@ function pickDk(sourceIdx, isolatedKey) {
   return useDk;
 }
 
+// Idle warm-up, driven by the main thread's startWarmup(). The first decompile
+// of a big class used to trip V8's wasm tier-up: TurboFan optimizes the hot
+// decompiler functions on a background thread per core, and that burst (plus
+// the Liftoff-speed decompile it slowed down) is the CPU spike a click caused
+// — 375% peak and ~900 ms of compile CPU on the first 70k-char class, measured
+// in Chrome 139. Exercising the same code paths ahead of time moves the
+// tier-up off the click.
+//
+// One call runs METHOD decompiles of random classes for ~sliceMs and returns:
+// a single method is small (≤ ~60 ms measured), so a click queued behind a
+// slice waits at most that long — a random whole class could be a 900k-char
+// monster that holds the worker for seconds. Measured alternatives that lost:
+// whole-class warm-up (unbounded slices), small-class + method hybrid (no
+// gain, higher peak), sharing one compiled Module with the main thread (V8
+// already shares it). The decompiled text is discarded.
+//
+// The class list stays an embind vector and is indexed per draw — copying a
+// 100k-class list into JS strings would itself hold the queue (review).
+let warm = null;                       // { dk, cls: VectorString, size, seed, methods } for the current corpus
+function handleWarmup({ sliceMs }) {
+  if (!dk) return { n: 0 };
+  if (!warm || warm.dk !== dk) {
+    if (warm) warm.cls.delete();
+    const cls = dk.listClasses();
+    warm = { dk, cls, size: cls.size(), seed: 7, methods: [] };
+  }
+  const W = warm;
+  if (!W.size) return { n: 0 };
+  const rnd = () => { W.seed = (W.seed * 1103515245 + 12345) & 0x7fffffff; return W.seed / 0x7fffffff; };
+  const t0 = performance.now(); let n = 0;
+  while (performance.now() - t0 < sliceMs) {
+    if (!W.methods.length) {
+      const mv = dk.listClassMethods(W.cls.get(Math.floor(rnd() * W.size)));
+      for (let i = 0; i < mv.size(); i++) W.methods.push(mv.get(i));
+      mv.delete();
+      continue;
+    }
+    try { dk.decompileMethodJava(W.methods.pop()); n++; } catch (_) { /* warm-up only */ }
+  }
+  return { n };
+}
+
 function handleDecompile({ cls, sourceIdx, isolatedKey }) {
   return pickDk(sourceIdx, isolatedKey).decompileClassJava(cls);
 }
@@ -250,6 +298,7 @@ self.onmessage = (e) => {
       if (type === "load")             result = await handleLoad(msg);
       else if (type === "addDump")     result = await handleAddDump(msg);
       else if (type === "decompile")   result = handleDecompile(msg);
+      else if (type === "warmup")      result = handleWarmup(msg);
       else if (type === "extractIocs") result = handleExtractIocs(msg);
       else if (type === "addIsolated") result = await handleAddIsolated(msg);
       else if (type === "resetIsolated") { resetIsolated(msg); result = {}; }
