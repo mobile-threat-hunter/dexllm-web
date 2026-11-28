@@ -2617,12 +2617,21 @@ const WARMUP_BUDGET_MS = 1000, WARMUP_SLICE_MS = 25, WARMUP_GAP_MS = 120, WARMUP
 // Give up if the gates never open (a dead worker leaves _pending non-empty).
 const WARMUP_GIVE_UP_MS = 60000;
 let warmGen = 0;
+// Once per page session: the tier-up lives in the wasm module, which every
+// later load / dump reuses, so warming again for a second APK only spent
+// another ~1 s of worker CPU. A warm-up cut short (a new load inside its
+// window) leaves the flag unset and the next load warms. (A per-slice
+// throughput plateau can't tell "already warm" apart — slice throughput swings
+// 67–340 methods with content, warm or cold.)
+let warmedThisSession = false;
 function startWarmup() {
   const gen = ++warmGen;
+  if (warmedThisSession) return;
   const started = performance.now();
   let spent = 0, quietSince = 0;
   const tick = async () => {
-    if (gen !== warmGen || spent >= WARMUP_BUDGET_MS || performance.now() - started > WARMUP_GIVE_UP_MS) return;
+    if (gen !== warmGen || performance.now() - started > WARMUP_GIVE_UP_MS) return;
+    if (spent >= WARMUP_BUDGET_MS) { warmedThisSession = true; return; }
     if (iocPending || permPending || _pending.size) { quietSince = 0; setTimeout(tick, WARMUP_GAP_MS); return; }
     // Then let the load's own tier-up drain first: overlapping it lifted the
     // load-phase peak to ~223% on 4 cores; 1.5 s of quiet brings it to ~173%
