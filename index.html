@@ -2637,7 +2637,7 @@ function startWarmup() {
   const tick = async () => {
     if (gen !== warmGen || performance.now() - started > WARMUP_GIVE_UP_MS) return;
     if (spent >= WARMUP_BUDGET_MS) { warmedThisSession = true; return; }
-    if (iocPending || permPending || _pending.size) { quietSince = 0; setTimeout(tick, WARMUP_GAP_MS); return; }
+    if (iocPending || permPending || _pending.size || pacedActive) { quietSince = 0; setTimeout(tick, WARMUP_GAP_MS); return; }
     // Then let the load's own tier-up drain first: overlapping it lifted the
     // load-phase peak to ~223% on 4 cores; 1.5 s of quiet brings it to ~173%
     // (the old build's load peaked ~200%) with the same first-click result.
@@ -7458,6 +7458,30 @@ window.addEventListener("popstate", (e) => {
 });
 
 let selectGen = 0;          // bumped per class-switching click (selectClass)
+// Paced decompile: the worker decompiles a big class method by method in
+// DECOMPILE_SLICE_MS slices and the main thread rests between slices, so the
+// work runs at DECOMPILE_DUTY of one core instead of pinning it — the
+// decompile was the bulk of a big-class click's CPU peak. A class that fits in
+// one slice (most of them) lands as fast as before. Abandoned as soon as a
+// newer click supersedes it; the idle warm-up stays out while it runs.
+const DECOMPILE_SLICE_MS = 8, DECOMPILE_DUTY = 0.5;
+const SUPERSEDED = Symbol("superseded");
+let pacedActive = 0;
+async function decompilePaced(myClick, msg, onProgress) {
+  pacedActive++;
+  try {
+    for (;;) {
+      const t0 = performance.now();
+      const r = await wcall({ type: "decompileSlice", req: myClick, sliceMs: DECOMPILE_SLICE_MS, ...msg });
+      if (r.done) return r.text;
+      if (selectGen !== myClick) return SUPERSEDED;
+      onProgress(r.i, r.n);
+      const work = performance.now() - t0;
+      await new Promise(res => setTimeout(res, work * (1 / DECOMPILE_DUTY - 1)));
+      if (selectGen !== myClick) return SUPERSEDED;
+    }
+  } finally { pacedActive--; }
+}
 function selectClass(cls, el, hint) {
   // Dismiss any open callers popup — its anchor token is about to be replaced.
   const pop = document.getElementById("callerpop");
@@ -7535,11 +7559,21 @@ function selectClass(cls, el, hint) {
     commit();
     code.textContent = "";
     // The worker runs one job at a time, so a click during the deferred
-    // indicator scan waits for the scan to finish. Say so rather than letting
-    // the spinner imply the decompile itself is this slow.
-    vmeta.innerHTML = '<span class="spin"></span>' +
-      (iocPending ? "queued behind the indicator scan…" : "decompiling…");
+    // indicator scan waits for the scan to finish. Say so rather than implying
+    // the decompile itself is this slow. Plain text, no spinner: an animating
+    // spinner makes the GPU process recomposite every frame.
+    vmeta.textContent = iocPending ? "queued behind the indicator scan…" : "decompiling…" + progressText;
+    showProgress = true;
   }, 250);
+  let progressText = "", showProgress = false, lastProgress = 0;
+  const onProgress = (i, n) => {
+    progressText = ` ${Math.floor(i * 100 / n)}%`;
+    const now = performance.now();
+    if (showProgress && now - lastProgress > 100 && selectGen === myClick) {
+      lastProgress = now;
+      vmeta.textContent = "decompiling…" + progressText;
+    }
+  };
   // Route the decompile call.
   //   - "all" tab (runtime only): aggregated dk, sourceIdx=-1
   //   - Runtime per-dex tab: route to that dex's owning source so cross-source
@@ -7565,10 +7599,10 @@ function selectClass(cls, el, hint) {
   const reqClass = cls;
   // Decompile is now async via the worker — the main thread stays responsive
   // even while a heavy class takes seconds in wasm.
-  wcall({ type: "decompile", cls: reqClass, sourceIdx, isolatedKey }).then(java => {
+  decompilePaced(myClick, { cls: reqClass, sourceIdx, isolatedKey }, onProgress).then(java => {
     // Discard out-of-order responses: if the user clicked a different class
     // while this one was decompiling, ignore this result.
-    if (currentClass !== reqClass) return;
+    if (java === SUPERSEDED || currentClass !== reqClass || selectGen !== myClick) return;
     const ms = (performance.now() - reqStart).toFixed(0);
     const text = java || "// (empty — external/abstract class)";
     rawCodeCache = text;
@@ -7578,7 +7612,7 @@ function selectClass(cls, el, hint) {
       (renderCode.plainLarge ? " · plain (large)" : "");
     if (hint) locateAndGlow(hint);
   }).catch(err => {
-    if (currentClass !== reqClass) return;
+    if (currentClass !== reqClass || selectGen !== myClick) return;
     // err.message comes from the worker's describeError — already a string.
     // describeError handles every other case defensively.
     rawCodeCache = "";

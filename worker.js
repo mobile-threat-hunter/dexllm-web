@@ -10,6 +10,7 @@
 //   main → worker: { id, type: "load",     bytes: Uint8Array, label: string }
 //                  { id, type: "addDump",  bytes: Uint8Array, label: string, vfs: string }
 //                  { id, type: "decompile", cls: string, sourceIdx: number /*-1 = aggregated dk*/ }
+//                  { id, type: "decompileSlice", req, cls, sourceIdx, isolatedKey, sliceMs }  (paced)
 //                  { id, type: "extractIocs", sourceIdx: number, isolatedKey }
 //                  { id, type: "warmup", sliceMs: number }   (idle tier-up warm-up)
 //                  { id, type: "reset" }
@@ -233,6 +234,32 @@ function handleWarmup({ sliceMs }) {
   return { n };
 }
 
+// Paced decompile, driven by selectClass. One call decompiles the next methods
+// of `cls` for ~sliceMs and reports progress; the call that runs out of
+// methods assembles the class with decompileClassJava, which reuses the
+// engine's per-method LRU — measured 0.1–0.2 ms, byte-identical to a one-shot
+// decompile, and the per-method total equals the one-shot time. A single
+// method took ≤ 5 ms on the corpus, so slices stay short; the main thread
+// spaces them out so a big class no longer pins a core for its whole decompile.
+let paced = null;                      // { req, d, cls, methods, i }
+function handleDecompileSlice({ req, cls, sourceIdx, isolatedKey, sliceMs }) {
+  if (!paced || paced.req !== req) {
+    const d = pickDk(sourceIdx, isolatedKey);
+    const mv = d.listClassMethods(cls), methods = [];
+    for (let i = 0; i < mv.size(); i++) methods.push(mv.get(i));
+    mv.delete();
+    paced = { req, d, cls, methods, i: 0 };
+  }
+  const P = paced, t0 = performance.now();
+  while (P.i < P.methods.length && performance.now() - t0 < sliceMs) {
+    try { P.d.decompileMethodJava(P.methods[P.i]); } catch (_) { /* the class call reports it */ }
+    P.i++;
+  }
+  if (P.i < P.methods.length) return { done: false, i: P.i, n: P.methods.length };
+  paced = null;
+  return { done: true, text: P.d.decompileClassJava(P.cls) };
+}
+
 function handleDecompile({ cls, sourceIdx, isolatedKey }) {
   return pickDk(sourceIdx, isolatedKey).decompileClassJava(cls);
 }
@@ -298,6 +325,7 @@ self.onmessage = (e) => {
       if (type === "load")             result = await handleLoad(msg);
       else if (type === "addDump")     result = await handleAddDump(msg);
       else if (type === "decompile")   result = handleDecompile(msg);
+      else if (type === "decompileSlice") result = handleDecompileSlice(msg);
       else if (type === "warmup")      result = handleWarmup(msg);
       else if (type === "extractIocs") result = handleExtractIocs(msg);
       else if (type === "addIsolated") result = await handleAddIsolated(msg);
