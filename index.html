@@ -6772,7 +6772,9 @@ const SAME_HL = typeof Highlight === "function" && typeof CSS !== "undefined" &&
 let codeText = "";              // the text renderCode last rendered (== codeLineCache.join("\n"))
 let _codeLineStarts = null;     // char offset of each codeLineCache line; lazy, reset per render
 let _codeNodeMap = null;        // { starts, nodes } text-node offsets; lazy, reset per render
+let sameNameWord = null;       // the word whose marks are live (re-applied when a lazy chunk is colored)
 function clearSameName() {
+  sameNameWord = null;
   if (!SAME_HL) return;
   CSS.highlights.delete("dx-same");
   CSS.highlights.delete("dx-same-cur");
@@ -6910,6 +6912,7 @@ function markSameName(word) {
   if (!cur) return;                              // clicked inside a string / comment
   CSS.highlights.set("dx-same", new Highlight(...hits));
   CSS.highlights.set("dx-same-cur", new Highlight(cur));
+  sameNameWord = word;
 }
 
 // Click delegation on #code: route to caller popup, callee navigation, or
@@ -7488,8 +7491,16 @@ function selectClass(cls, el, hint) {
   // The worker runs one job at a time, so a click during the deferred indicator
   // scan waits for the scan to finish. Say so rather than letting the spinner
   // imply the decompile itself is this slow.
-  $("#vmeta").innerHTML = '<span class="spin"></span>' +
-    (iocPending ? "queued behind the indicator scan…" : "decompiling…");
+  // The spinner only joins after 250 ms: most decompiles finish sooner once the
+  // engine is warm, and while it spins the GPU process recomposites the window
+  // every frame (GPU CPU on a slow first decompile 210 → 139 ms with the delay,
+  // measured on 4 cores).
+  const vmeta = $("#vmeta");
+  vmeta.textContent = iocPending ? "queued behind the indicator scan…" : "decompiling…";
+  setTimeout(() => {
+    if (currentClass === cls && /^(decompiling|queued)/.test(vmeta.textContent) && !vmeta.querySelector(".spin"))
+      vmeta.insertAdjacentHTML("afterbegin", '<span class="spin"></span>');
+  }, 250);
   $("#code").textContent = "";
   renderIocBar(cls);
   // Route the decompile call.
@@ -7569,7 +7580,14 @@ function renderCode(text) {
   // Line height is uniform either way so the glow overlay (top = line × lh)
   // stays aligned to the lines reported by codeLineCache.
   renderCode.plainLarge = text.length > 200000;
-  const lines = renderCode.plainLarge ? null : highlight(text).split("\n");
+  // Highlighted classes over one chunk are colored per chunk, lazily: only the
+  // first LAZY_EAGER chunks at render, the rest as each nears the viewport
+  // (content-visibility relevance fires before it scrolls in). Measured on 4
+  // cores: main-thread work of a big-class click 79 → 62 ms.
+  const lazy = !renderCode.plainLarge && n > CHUNK_LINES;
+  renderCode.lazy = lazy;
+  renderCode.carry = lazy ? multilineCarry(text, n) : null;
+  const lines = renderCode.plainLarge || lazy ? null : highlight(text).split("\n");
   if (n <= CHUNK_LINES) {
     code.innerHTML = lines ? lines.join("\n") : escHtml(text);
   } else {
@@ -7578,14 +7596,87 @@ function renderCode(text) {
     for (let i = 0; i < n; i += CHUNK_LINES) {
       const cnt = Math.min(CHUNK_LINES, n - i);
       const trail = codeLineCache[i + cnt - 1] === "" ? " trail" : "";
+      const k = i / CHUNK_LINES;
       html += '<div class="chunk' + trail + '" style="contain-intrinsic-size:0 ' + (cnt * lh) + 'px">' +
         (lines ? lines.slice(i, i + CHUNK_LINES).join("\n")
-               : escHtml(codeLineCache.slice(i, i + CHUNK_LINES).join("\n"))) + '</div>';
+         : lazy && k < LAZY_EAGER ? highlightChunk(k)
+         : escHtml(codeLineCache.slice(i, i + CHUNK_LINES).join("\n"))) + '</div>';
     }
     code.innerHTML = html;
+    if (lazy) {
+      [...code.children].forEach((ch, k) => {
+        if (!ch.classList.contains("chunk")) return;
+        ch.__k = k;
+        if (k < LAZY_EAGER) { ch.__hl = true; return; }
+        ch.addEventListener("contentvisibilityautostatechange", (e) => { if (!e.skipped) colorChunk(ch); });
+      });
+    }
   }
   const g = document.createElement("div"); g.id = "glowline";
   code.appendChild(g);
+}
+
+const LAZY_EAGER = 2;
+// Color one lazily rendered chunk in place. Its text nodes change, so the
+// offset map is rebuilt and live same-name marks are re-applied.
+function colorChunk(ch) {
+  if (!ch || ch.__hl || !renderCode.lazy) return;
+  ch.__hl = true;
+  ch.innerHTML = highlightChunk(ch.__k);
+  _codeNodeMap = null;
+  if (sameNameWord) markSameName(sameNameWord);
+}
+// Color the chunk holding line `idx` now (a jump straight to a deep line
+// would otherwise show it uncolored for a frame).
+function colorChunkAt(idx) {
+  if (!renderCode.lazy) return;
+  const ch = [...$("#code").children].filter(c => c.classList.contains("chunk"))[Math.floor(idx / CHUNK_LINES)];
+  colorChunk(ch);
+}
+// highlight() for chunk k on its own. Comment / string tokens that span lines
+// (renderCode.carry: every such token overlapping this chunk, whether it
+// starts before it, ends after it, or both) are emitted with their class per
+// line; only the text between them is re-tokenized. Matches highlight() over
+// the whole class token for token (verified on the corpus).
+function highlightChunk(k) {
+  const ls = codeLineStarts();
+  const a = ls[k * CHUNK_LINES];
+  const lastLine = Math.min(codeLineCache.length, (k + 1) * CHUNK_LINES) - 1;
+  const b = ls[lastLine] + codeLineCache[lastLine].length;
+  const toks = (renderCode.carry && renderCode.carry.get(k)) || [];
+  let out = "", pos = a;
+  for (const t of toks) {
+    const s0 = Math.max(t.start, a), e0 = Math.min(t.end, b);
+    if (s0 > pos) out += highlight(codeText.slice(pos, s0));
+    out += codeText.slice(s0, e0).split("\n").map(p => `<span class="${t.cls}">${escHtml(p)}</span>`).join("\n");
+    pos = e0;
+  }
+  return out + highlight(codeText.slice(pos, b));
+}
+// Map chunk index → the comment / string tokens spanning lines that overlap
+// it, in order. Scans only those token shapes; they start at the same
+// positions as in highlight() (identifiers, numbers and annotations can never
+// contain / " ').
+const ML_RE = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g;
+function multilineCarry(text, n) {
+  const ls = codeLineStarts(), map = new Map();
+  ML_RE.lastIndex = 0;
+  for (let m; (m = ML_RE.exec(text)); ) {
+    if (!m[0].includes("\n")) continue;
+    const t = { start: m.index, end: m.index + m[0].length, cls: m[1] ? "tk-com" : "tk-str" };
+    const k0 = Math.floor(lineOfOffset(ls, t.start) / CHUNK_LINES), k1 = Math.floor(lineOfOffset(ls, t.end - 1) / CHUNK_LINES);
+    if (k0 === k1) continue;                    // inside one chunk: plain highlight() handles it
+    for (let k = k0; k <= k1 && k * CHUNK_LINES < n; k++) {
+      if (!map.has(k)) map.set(k, []);
+      map.get(k).push(t);
+    }
+  }
+  return map;
+}
+function lineOfOffset(ls, off) {
+  let lo = 0, hi = ls.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (ls[mid] <= off) lo = mid; else hi = mid - 1; }
+  return lo;
 }
 
 // Pixel line height of #code's text rendering. parseFloat(getComputedStyle
@@ -7738,6 +7829,7 @@ function locateAndGlow(hint) {
   const lh = measureCodeLh(code);
   const padTop = parseFloat(getComputedStyle(code).paddingTop) || 0;
   const top = padTop + target * lh;
+  colorChunkAt(target);
   g.style.top = top + "px"; g.style.height = lh + "px";
   g.classList.add("on");
   code.scrollTop = Math.max(0, top - code.clientHeight / 2 + lh / 2);     // instant center
