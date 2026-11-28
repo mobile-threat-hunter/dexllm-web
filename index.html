@@ -898,6 +898,12 @@ window.__DEXLLM_BUILD = "f284dbf-2";
     font-feature-settings:"calt", "liga", "ss01";
   }
   #code .chunk { display:block; content-visibility:auto; }
+  /* A block's trailing "\n" makes no line box under white-space:pre, so a chunk
+     whose last line is empty would render one line short and shift every line
+     below it up by one: line = top / lh math (clicks, glow, same-name marks)
+     then lands a line off. Generated content restores the line box without
+     touching textContent, selection or copy. */
+  #code .chunk.trail::after { content:"\200B"; }
   #glowline {
     position:absolute; left:0; right:0; display:none; pointer-events:none;
     background:linear-gradient(90deg,
@@ -3944,7 +3950,12 @@ function highlight(code) {
       else if (/^\s*\(/.test(code.slice(last))) cls = "tk-fun"; // lowercase + '(' = method
       else cls = "tk-ide";                                        // any other identifier — clickable as field candidate
     }
-    out += cls ? `<span class="${cls}">${escHtml(t)}</span>` : escHtml(t);
+    // A token spanning lines (block comment, multi-line string) closes and
+    // reopens its span at every newline, so no tag ever crosses a line break:
+    // renderCode splits the HTML on "\n" into content-visibility chunks.
+    if (!cls) out += escHtml(t);
+    else if (!t.includes("\n")) out += `<span class="${cls}">${escHtml(t)}</span>`;
+    else out += t.split("\n").map(p => `<span class="${cls}">${escHtml(p)}</span>`).join("\n");
   }
   out += escHtml(code.slice(last));
   return out;
@@ -6775,22 +6786,60 @@ function codeLineStarts() {
 function codeNodeMap() {
   if (_codeNodeMap) return _codeNodeMap;
   const code = $("#code"), starts = [], nodes = [];
-  if (renderCode.plainLarge) {
-    // One text node per chunk, and no "\n" between chunks — anchor each node
-    // on its first line's offset instead of summing node lengths.
+  const chunks = [...code.children].filter(ch => ch.classList.contains("chunk"));
+  if (chunks.length) {
+    // No "\n" between chunks, so anchor each chunk on its first line's offset
+    // and sum node lengths only within the chunk (plain chunks hold one text
+    // node, highlighted chunks one per token).
     const ls = codeLineStarts();
-    let i = 0;
-    for (const ch of code.children) {
-      if (!ch.classList.contains("chunk")) continue;
-      if (ch.firstChild) { starts.push(ls[i * CHUNK_LINES]); nodes.push(ch.firstChild); }
-      i++;
-    }
+    chunks.forEach((ch, i) => {
+      const tw = document.createTreeWalker(ch, NodeFilter.SHOW_TEXT);
+      for (let n = tw.nextNode(), off = ls[i * CHUNK_LINES]; n; n = tw.nextNode()) { starts.push(off); nodes.push(n); off += n.length; }
+    });
   } else {
     const tw = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
     for (let n = tw.nextNode(), off = 0; n; n = tw.nextNode()) { starts.push(off); nodes.push(n); off += n.length; }
   }
   return (_codeNodeMap = { starts, nodes });
 }
+// Source offset of a DOM boundary point inside #code, or null outside it. An
+// element point (a triple-click or a drag past a line end) maps to where the
+// first text after it starts, or to the end of the source when none follows.
+function codeOffsetOf(node, off) {
+  const code = $("#code"), map = codeNodeMap();
+  if (!map.index) map.index = new Map(map.nodes.map((n, i) => [n, i]));
+  if (node.nodeType === Node.TEXT_NODE) {
+    const i = map.index.get(node);
+    return i == null ? null : map.starts[i] + off;
+  }
+  if (!code.contains(node)) return null;
+  const tw = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  let t = null;
+  const after = node.childNodes[off];
+  if (after) {
+    if (after.nodeType === Node.TEXT_NODE) t = after;
+    else { tw.currentNode = after; t = tw.nextNode(); }   // descendants of `after` come first
+  } else {
+    let last = node; while (last.lastChild) last = last.lastChild;
+    tw.currentNode = last; t = tw.nextNode();              // first text after the whole element
+  }
+  if (t && map.index.has(t)) return map.starts[map.index.get(t)];
+  return codeText.length;
+}
+// Copy from the viewer slices the SOURCE text instead of letting the browser
+// serialize the DOM: across content-visibility chunks Chrome drops the blank
+// line when a chunk ends in an empty line (block-end "\n" + block break
+// serialize as one newline), so a selection over that boundary copied one
+// line short. Selections reaching outside #code keep the default behaviour.
+$("#code").addEventListener("copy", (e) => {
+  const sel = getSelection();
+  if (!sel.rangeCount || sel.isCollapsed || !codeText) return;
+  const r = sel.getRangeAt(0);
+  const a = codeOffsetOf(r.startContainer, r.startOffset), b = codeOffsetOf(r.endContainer, r.endOffset);
+  if (a == null || b == null || b < a || !e.clipboardData) return;
+  e.clipboardData.setData("text/plain", codeText.slice(a, b));
+  e.preventDefault();
+});
 function _nodeIdxAt(map, off) {                  // last node starting at or before off
   let lo = 0, hi = map.starts.length - 1;
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (map.starts[mid] <= off) lo = mid; else hi = mid - 1; }
@@ -7507,29 +7556,33 @@ function renderCode(text) {
   codeText = text; _codeLineStarts = null; _codeNodeMap = null;
   codeLineCache = text.split("\n");
   const n = codeLineCache.length;
-  // Two paths:
-  //   <=200k chars → full syntax highlight (highlight() emits .tk-* spans
-  //                  per token; total node count is fine at this size).
-  //   > 200k chars → plain text, split into content-visibility chunks so the
-  //                  browser only lays out/paints the visible chunk. We skip
-  //                  per-token spans here because tens of thousands of nodes
-  //                  on top of chunking is what reintroduces the jank we just
-  //                  fixed (a 3.6M-char class). vmeta gains "· plain (large)".
+  // Two paths, both split into CHUNK_LINES-line content-visibility chunks so
+  // the browser only styles, lays out and paints the chunks on screen:
+  //   <=200k chars → syntax highlighted (.tk-* spans per token). Chunked too
+  //                  since 2026-11-28: one 1,300-line highlighted blob made
+  //                  every big-class click lay out, shape and GPU-raster the
+  //                  whole class at once (main ~67 ms + GPU ~62 ms, measured).
+  //   > 200k chars → plain text. We skip per-token spans here because tens of
+  //                  thousands of nodes on top of chunking is what reintroduces
+  //                  the jank we just fixed (a 3.6M-char class). vmeta gains
+  //                  "· plain (large)".
   // Line height is uniform either way so the glow overlay (top = line × lh)
   // stays aligned to the lines reported by codeLineCache.
-  renderCode.plainLarge = false;
-  if (text.length > 200000) {
-    renderCode.plainLarge = true;
+  renderCode.plainLarge = text.length > 200000;
+  const lines = renderCode.plainLarge ? null : highlight(text).split("\n");
+  if (n <= CHUNK_LINES) {
+    code.innerHTML = lines ? lines.join("\n") : escHtml(text);
+  } else {
     const lh = measureCodeLh(code);
     let html = "";
     for (let i = 0; i < n; i += CHUNK_LINES) {
       const cnt = Math.min(CHUNK_LINES, n - i);
-      html += '<div class="chunk" style="contain-intrinsic-size:0 ' + (cnt * lh) +
-        'px">' + escHtml(codeLineCache.slice(i, i + CHUNK_LINES).join("\n")) + '</div>';
+      const trail = codeLineCache[i + cnt - 1] === "" ? " trail" : "";
+      html += '<div class="chunk' + trail + '" style="contain-intrinsic-size:0 ' + (cnt * lh) + 'px">' +
+        (lines ? lines.slice(i, i + CHUNK_LINES).join("\n")
+               : escHtml(codeLineCache.slice(i, i + CHUNK_LINES).join("\n"))) + '</div>';
     }
     code.innerHTML = html;
-  } else {
-    code.innerHTML = highlight(text);
   }
   const g = document.createElement("div"); g.id = "glowline";
   code.appendChild(g);
