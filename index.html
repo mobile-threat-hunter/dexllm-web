@@ -900,6 +900,9 @@ window.__DEXLLM_BUILD = "f284dbf-2";
     font-feature-settings:"calt", "liga", "ss01";
   }
   #code .chunk { display:block; content-visibility:auto; }
+  /* The previous class while the next one decompiles (selectClass): still on
+     screen, but its stale DOM must not take clicks. */
+  #code.stale { pointer-events:none; }
   /* A block's trailing "\n" makes no line box under white-space:pre, so a chunk
      whose last line is empty would render one line short and shift every line
      below it up by one: line = top / lh math (clicks, glow, same-name marks)
@@ -7410,9 +7413,11 @@ function pushNavState(hint) {
     viewMode,
     selectedDex,
   };
-  // location.hash carries the class descriptor for refresh / share. The
-  // `#L...;` form survives URL encoding (no `&` or `=` collisions).
-  try { history.pushState(state, "", "#" + encodeURIComponent(currentClass)); }
+  // State only, URL unchanged: back/forward work from `state`, and nothing
+  // ever read the old `#<class>` hash back. Rewriting the URL on every click
+  // made the browser process re-render its address bar inside the click's
+  // busiest 20 ms.
+  try { history.pushState(state, ""); }
   catch (_) { /* iframe / sandboxed contexts may refuse; just don't add history */ }
 }
 window.addEventListener("popstate", (e) => {
@@ -7452,6 +7457,7 @@ window.addEventListener("popstate", (e) => {
   }
 });
 
+let selectGen = 0;          // bumped per class-switching click (selectClass)
 function selectClass(cls, el, hint) {
   // Dismiss any open callers popup — its anchor token is about to be replaced.
   const pop = document.getElementById("callerpop");
@@ -7463,23 +7469,27 @@ function selectClass(cls, el, hint) {
   // within-class hint jumps the live row is reused and we only scroll when it
   // actually left the list viewport, so rapid indicator/caller clicks don't
   // yank the scroll position (review finding).
-  if (!el) {
-    if (cls === currentClass && selectedEl && selectedEl.isConnected &&
-        selectedEl.__clsDesc === cls) {
-      el = selectedEl;
-      _reopenBuiltAncestors(el);
-      if (!_inListViewport(el)) el.scrollIntoView({ block: "center", behavior: "instant" });
-    } else {
-      el = revealClassInTree(cls);
-      if (el) el.scrollIntoView({ block: "center", behavior: "instant" });
+  const markTree = () => {
+    if (el && !el.isConnected) el = null;       // list rebuilt while the decompile ran
+    if (!el) {
+      if (cls === currentClass && selectedEl && selectedEl.isConnected &&
+          selectedEl.__clsDesc === cls) {
+        el = selectedEl;
+        _reopenBuiltAncestors(el);
+        if (!_inListViewport(el)) el.scrollIntoView({ block: "center", behavior: "instant" });
+      } else {
+        el = revealClassInTree(cls);
+        if (el) el.scrollIntoView({ block: "center", behavior: "instant" });
+      }
     }
-  }
-  if (selectedEl) selectedEl.classList.remove("sel");
-  selectedEl = el || null;
-  if (el) el.classList.add("sel");
+    if (selectedEl) selectedEl.classList.remove("sel");
+    selectedEl = el || null;
+    if (el) el.classList.add("sel");
+  };
   // Same class already on screen → don't re-decompile/re-render; just re-glow.
   // This makes jumping between indicators/callers within one class instant.
   if (cls === currentClass && codeLineCache.length) {
+    markTree();
     if (hint) locateAndGlow(hint);
     return;
   }
@@ -7496,24 +7506,40 @@ function selectClass(cls, el, hint) {
   currentClass = cls;
   updateDexNote();
   pushNavState(hint);
-  $("#vname").textContent = displayClassDesc(cls);
-  $("#vname").title = cls;
-  updateViewerDexBadge();
-  // The worker runs one job at a time, so a click during the deferred indicator
-  // scan waits for the scan to finish. Say so rather than letting the spinner
-  // imply the decompile itself is this slow.
-  // The spinner only joins after 250 ms: most decompiles finish sooner once the
-  // engine is warm, and while it spins the GPU process recomposites the window
-  // every frame (GPU CPU on a slow first decompile 210 → 139 ms with the delay,
-  // measured on 4 cores).
-  const vmeta = $("#vmeta");
-  vmeta.textContent = iocPending ? "queued behind the indicator scan…" : "decompiling…";
+  // Nothing on screen changes while the worker decompiles: the tree mark, the
+  // viewer header, the IoC bar and the code all switch in the frame the result
+  // lands, and the previous class stays (inert) until then. Repainting at click
+  // time put a frame's main/GPU/browser work into the same 20 ms as the
+  // decompile — the click's CPU peak. Only a decompile still running after
+  // 250 ms gets the immediate treatment: mark, header, cleared pane,
+  // "decompiling…" and the spinner (warm decompiles land well before; a
+  // spinning spinner makes the GPU process recomposite every frame).
+  const code = $("#code"), vmeta = $("#vmeta");
+  code.classList.add("stale");
+  // This click's own token: a 250 ms timer left by an earlier click on the
+  // SAME class must not fire into this one (it saw "same class, no result
+  // yet" and showed the spinner / cleared pane early).
+  const myClick = ++selectGen;
+  let committed = false;
+  const commit = () => {
+    if (committed) return;
+    committed = true;
+    markTree();
+    $("#vname").textContent = displayClassDesc(cls);
+    $("#vname").title = cls;
+    updateViewerDexBadge();
+    renderIocBar(cls);
+  };
   setTimeout(() => {
-    if (currentClass === cls && /^(decompiling|queued)/.test(vmeta.textContent) && !vmeta.querySelector(".spin"))
-      vmeta.insertAdjacentHTML("afterbegin", '<span class="spin"></span>');
+    if (selectGen !== myClick || codeLineCache.length) return;   // landed or superseded
+    commit();
+    code.textContent = "";
+    // The worker runs one job at a time, so a click during the deferred
+    // indicator scan waits for the scan to finish. Say so rather than letting
+    // the spinner imply the decompile itself is this slow.
+    vmeta.innerHTML = '<span class="spin"></span>' +
+      (iocPending ? "queued behind the indicator scan…" : "decompiling…");
   }, 250);
-  $("#code").textContent = "";
-  renderIocBar(cls);
   // Route the decompile call.
   //   - "all" tab (runtime only): aggregated dk, sourceIdx=-1
   //   - Runtime per-dex tab: route to that dex's owning source so cross-source
@@ -7546,6 +7572,7 @@ function selectClass(cls, el, hint) {
     const ms = (performance.now() - reqStart).toFixed(0);
     const text = java || "// (empty — external/abstract class)";
     rawCodeCache = text;
+    commit();
     renderCode(applyRenames(text, reqClass));
     $("#vmeta").textContent = `${text.length} chars · ${ms}ms${dexNote}` +
       (renderCode.plainLarge ? " · plain (large)" : "");
@@ -7555,6 +7582,7 @@ function selectClass(cls, el, hint) {
     // err.message comes from the worker's describeError — already a string.
     // describeError handles every other case defensively.
     rawCodeCache = "";
+    commit();
     renderCode("// decompile failed: " + describeError(err));
     $("#vmeta").textContent = "decompile failed" + dexNote;
   });
@@ -7574,6 +7602,7 @@ let codeLineCache = [];
 const CHUNK_LINES = 100;
 function renderCode(text) {
   const code = $("#code");
+  code.classList.remove("stale");
   clearSameName();
   codeText = text; _codeLineStarts = null; _codeNodeMap = null;
   codeLineCache = text.split("\n");
