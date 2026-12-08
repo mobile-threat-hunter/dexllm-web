@@ -114,14 +114,16 @@ function resetState() {
 }
 
 // resetIsolated({keepExtras:true}) preserves the user's Isolated-mode "+ dex"
-// additions (string-keyed "x1"/"x2"/...) while dropping the regular APK dexes
-// (numeric keys). Used when Runtime adds a dump and the aggregate dk is
+// additions ("x1"/"x2"/...) while dropping the isolated view of the loaded
+// sources ("i<si>.<k>", rebuilt from them). Used when Runtime adds a dump and the aggregate dk is
 // rebuilt — the runtime change must NOT clobber Isolated-only extras.
 function resetIsolated(opts) {
   const keepExtras = !!(opts && opts.keepExtras);
   for (const [key, isoDk] of [...isolatedMap]) {
-    if (keepExtras && typeof key === "string") continue;
+    if (keepExtras && typeof key === "string" && key[0] === "x") continue;
     try { isoDk.delete(); } catch (_) {}
+    // Same vfs names the main thread writes (addIsolated carries them).
+    try { Module.FS.unlink(typeof key === "string" && key[0] === "x" ? `/extra-${key}.dex` : `/iso-${key}.dex`); } catch (_) {}
     isolatedMap.delete(key);
   }
 }
@@ -133,11 +135,7 @@ function rebuildDk() {
   if (dk && !aliasesOrig) { try { dk.delete(); } catch (_) {} }
   dk = null;
   if (!dumpedSources.length) { dk = originalSource.dk; return; }
-  const VS = new Module.VectorString();
-  for (const d of dumpedSources) VS.push_back(d.vfs);
-  VS.push_back(originalSource.vfs);
-  try { dk = new Module.WasmDexKit(VS, true); }
-  finally { VS.delete(); }
+  dk = openDk([...dumpedSources.map(d => d.vfs), originalSource.vfs], loadMode);
 
   // Recompute baseDexId per source for routing.
   let cursor = 0;
@@ -148,14 +146,26 @@ function rebuildDk() {
 // `bytes` arrives as a transferred Uint8Array; FS.writeFile copies it into the
 // wasm heap itself, so wrapping it in another new Uint8Array(bytes) here only
 // added a second full-size memcpy (50 MB on a big APK) and its GC churn.
-async function handleLoad({ bytes, label }) {
+// The main thread's load mode (dexllm#120): "runtime" = ART's open, or
+// "isolated" when ART would open nothing from the file. The aggregate and the
+// per-source DexKits use it so dex_ids and rows match the main thread's.
+let loadMode = "runtime";
+function openDk(paths, mode) {
+  const VS = new Module.VectorString();
+  for (const p of paths) VS.push_back(p);
+  try { return new Module.WasmDexKit(VS, true, mode); }
+  finally { VS.delete(); }
+}
+
+async function handleLoad({ bytes, label, mode }) {
   resetState();
+  loadMode = mode || "runtime";
   const buf = bytes;
   try { Module.FS.writeFile("/input.bin", buf); } catch (_) {
     try { Module.FS.unlink("/input.bin"); } catch (_) {}
     Module.FS.writeFile("/input.bin", buf);
   }
-  const singleDk = new Module.WasmDexKit("/input.bin");
+  const singleDk = openDk(["/input.bin"], loadMode);
   const slotCount = singleDk.verifyReport().length;
   originalSource = { vfs: "/input.bin", label, slotCount, dk: singleDk, baseDexId: 0, dump: false };
   sources = [originalSource];
@@ -163,13 +173,14 @@ async function handleLoad({ bytes, label }) {
   return { dexCount: dk.dexCount() };
 }
 
-async function handleAddDump({ bytes, label, vfs }) {
+async function handleAddDump({ bytes, label, vfs, mode }) {
+  if (mode) loadMode = mode;
   const buf = bytes;
   try { Module.FS.writeFile(vfs, buf); } catch (_) {
     try { Module.FS.unlink(vfs); } catch (_) {}
     Module.FS.writeFile(vfs, buf);
   }
-  const singleDk = new Module.WasmDexKit(vfs);
+  const singleDk = openDk([vfs], loadMode);
   const slotCount = singleDk.verifyReport().length;
   const entry = { vfs, label, slotCount, dk: singleDk, baseDexId: 0, dump: true };
   dumpedSources.push(entry);
@@ -293,7 +304,7 @@ async function handleAddIsolated({ bytes, vfs, key }) {
     try { Module.FS.unlink(vfs); } catch (_) {}
     Module.FS.writeFile(vfs, buf);
   }
-  const isoDk = new Module.WasmDexKit(vfs);
+  const isoDk = openDk([vfs], "isolated");   // one dex, judged on its own
   const prev = isolatedMap.get(key);
   if (prev) { try { prev.delete(); } catch (_) {} }
   isolatedMap.set(key, isoDk);

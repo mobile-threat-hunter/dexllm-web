@@ -91,6 +91,7 @@ Standing caveats:
 - search_symbols accepts java form (com.foo.Bar.baz) and smali form (Lcom/foo/Bar;->baz) interchangeably; kind=string stays literal.
 - Results can be large: narrow with limit / offset / package_prefix; responses hard-cap at 200k chars.
 - After add_dump, call sites flagged shadowed:true never execute under first-wins load order — weigh the live copies.
+- load_apk defaults to mode=runtime: only the dexes ART's open would load (a zip stops at the first classesN.dex ART cannot open). Its "rejected" rows name what was left out; reload with mode=isolated to inspect dexes the device never loads. add_dump follows the session mode and fails for a dump that yields no dex in it.
 - load_renames applies display-level renames (shown alongside originals); load_apk resets the session including renames.
 
 Malware-analysis guidance:
@@ -143,10 +144,17 @@ Step 5 — Report. For each suspected behavior give: WHAT it does, the TRIGGER p
 server.registerTool("load_apk", {
   description: "Load an APK/DEX file from a local path into the analysis session. " +
     "Resets everything (previous APK, dumps, renames). Call this first." + DEX_ONLY,
-  inputSchema: { path: z.string().describe("absolute path to the .apk/.dex file") },
-}, wrap(async ({ path }) => {
+  inputSchema: {
+    path: z.string().describe("absolute path to the .apk/.dex file"),
+    mode: z.enum(["runtime", "isolated"]).optional().describe(
+      "runtime (default): load only what ART's open would — a zip stops at the first " +
+      "classesN.dex ART cannot open (corrupt, or a bad header checksum), so later dexes " +
+      "are rejected rows. isolated: judge each dex on its own and load every dex that " +
+      "verifies, including ones the device would never load. Rejected rows are returned."),
+  },
+}, wrap(async ({ path, mode }) => {
   clearRenames();
-  const r = await loadApk(path);
+  const r = await loadApk(path, mode || "runtime");
   return jsonResult({ ...r, note: "session reset; renames cleared" });
 }));
 

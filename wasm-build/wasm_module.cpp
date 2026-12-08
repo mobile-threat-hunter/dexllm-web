@@ -4,9 +4,10 @@
 //
 // JS API (mirrors index.html's expectations):
 //   class WasmDexKit
-//     ctor(path: string)                       // single-source load
+//     ctor(path: string)                       // single-source load (isolated mode)
+//     ctor(sources: VectorString, lenient: bool[, mode: "runtime"|"isolated"])
 //     dexCount(): number
-//     verifyReport(): Array<{dex_id,name,valid,reason}>
+//     verifyReport(): Array<{dex_id,name,valid,reason,source,art_open,art_deviations}>
 //     listClasses(): VectorString
 //     listClassMethods(cls): VectorString
 //     decompileClassJava(cls): string
@@ -131,6 +132,18 @@ public:
           decompiler_(std::make_unique<dexkit::dad::Decompiler>(
               ext_.GetCodeSource())) {}
 
+    // Same, with the load mode (dexllm#120). "runtime" loads only what ART's
+    // open would: a zip stops at the first classesN.dex ART cannot open, and a
+    // dex ART refuses (bad checksum included) is a rejected row. "isolated"
+    // judges every dex on its own and loads each one that verifies. Throws
+    // when no source yields a dex. embind dispatches overloads by arity only,
+    // so a single path goes in as a one-element vector.
+    WasmDexKit(const std::vector<std::string>& sources, bool lenient,
+               const std::string& mode)
+        : ext_(sources, lenient, dexkit::ext::ParseLoadMode(mode)),
+          decompiler_(std::make_unique<dexkit::dad::Decompiler>(
+              ext_.GetCodeSource())) {}
+
     int dexCount() const { return ext_.DexCount(); }
 
     // Source list the instance was loaded from (single path → length 1).
@@ -151,6 +164,14 @@ public:
             o.set("name", s.name);
             o.set("valid", s.valid);
             o.set("reason", s.reason);
+            o.set("source", s.source);
+            // dexllm#120: whether ART's open of this row's source would
+            // produce it (sequence-aware), and what a lenient verify accepted
+            // that ART would not (a header checksum mismatch included).
+            o.set("art_open", s.art_open);
+            val dev = val::array();
+            for (std::size_t j = 0; j < s.art_deviations.size(); ++j) dev.set(j, s.art_deviations[j]);
+            o.set("art_deviations", dev);
             arr.set(i++, o);
         }
         return arr;
@@ -945,6 +966,7 @@ EMSCRIPTEN_BINDINGS(dexllm_wasm) {
     class_<WasmDexKit>("WasmDexKit")
         .constructor<std::string>()
         .constructor<std::vector<std::string>, bool>()
+        .constructor<std::vector<std::string>, bool, std::string>()
         .function("dexCount",              &WasmDexKit::dexCount)
         .function("sources",               &WasmDexKit::sources)
         .function("locateClassDex",        &WasmDexKit::locateClassDex)

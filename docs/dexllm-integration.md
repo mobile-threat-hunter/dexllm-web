@@ -46,7 +46,7 @@ the biggest fetch in parallel with the rest of the document instead of after
 
 ```html
 <script>
-window.__DEXLLM_BUILD = "f284dbf-2";
+window.__DEXLLM_BUILD = "f284dbf-3";
 { const l = document.createElement("link");
   l.rel = "preload"; l.as = "fetch"; l.crossOrigin = "anonymous";
   l.href = "dexllm.wasm?v=" + window.__DEXLLM_BUILD;
@@ -201,19 +201,39 @@ race.
 
 ### Multiple sources: Runtime vs Isolated
 
-The app supports adding runtime-dumped dexes on top of the original APK. Both
-threads keep a **parallel, order-matched set of DexKits** so cross-source
-routing stays consistent:
+The two views are **independent loads** in the engine's two load modes
+(dexllm#120), passed through `WasmDexKit(VectorString, true, mode)`:
+
+- **Runtime** (default) opens every source in `"runtime"` mode: only what ART's
+  open would load. A zip stops at the first `classesN.dex` ART cannot open —
+  with `classes2.dex` corrupt (or carrying a bad header checksum),
+  `classes3.dex` is a rejected row too, not a loaded dex. The status pill's
+  tooltip lists each rejected row and its reason.
+- **Isolated** re-opens each source in `"isolated"` mode, where every dex is
+  judged on its own, and gives each dex that verifies a single-dex
+  `WasmDexKit` and a tab. Tabs are keyed `"<source>.<row>"` (`o` = the loaded
+  file, `d<N>` = `/dump-N.bin`), never runtime dex ids. A tab for a dex the
+  runtime load leaves out is underlined and says "not in runtime".
+- When ART would open **no** dex from the dropped file (a broken first
+  `classes.dex`, a bare `.dex` with a bad checksum), the runtime ctor throws:
+  the app loads the isolated aggregate instead, switches to Isolated with an
+  "ART opens no dex" notice and disables Runtime until a file ART can open is
+  loaded.
+
+Both threads keep a **parallel, order-matched set of DexKits** in the same mode
+so cross-source routing stays consistent:
 
 - **Runtime mode** (`addDumpedDex` → `addDump`): dumped dexes are aggregated
-  into one `WasmDexKit(VectorString, true)`. Sources are ordered **dumps first,
-  original last**, so on a class collision the unpacked/dumped class wins
-  (first-wins) — mirroring ART after a packer unpacks
-  ([`worker.js:122` `rebuildDk()`](../worker.js#L122)).
+  with the original. Sources are ordered **dumps first, original last**, so on
+  a class collision the unpacked/dumped class wins (first-wins) — mirroring ART
+  after a packer unpacks ([`worker.js` `rebuildDk()`](../worker.js)). A dump
+  follows the session mode, and one that yields no dex in it is refused, as
+  `dexllm.add_dumped_dexes` raises — a dump with a stale checksum is runtime-
+  refused and can be inspected via Isolated "+ dex".
 - **Isolated mode** (`addIsolatedDex` → `addIsolated`): each `classes*.dex`
-  gets its **own** single-dex `WasmDexKit`, keyed by global dex id, so per-dex
-  IoC / permission panels are truly isolated with no first-wins aggregation
-  ([`worker.js:212`](../worker.js#L212)).
+  gets its **own** single-dex `WasmDexKit`, so per-dex IoC / permission panels
+  are truly isolated with no first-wins aggregation. "+ dex" additions here are
+  keyed `x<N>` and survive runtime dump additions.
 
   **Component detection needs one extra step**, and has to. It walks *down*
   from each Android base through `findClassesBySuperclass`, so a single dex
@@ -244,8 +264,8 @@ actually invoked across [`index.html`](../index.html) and
 ### Loading & structure
 | Method | Used for |
 |---|---|
-| `new WasmDexKit(path)` / `new WasmDexKit(VectorString, true)` | Construct a single-source or aggregated multi-source kit. **Both load leniently** — see below. |
-| `verifyReport()` | Slot/dex count + integrity per source. |
+| `new WasmDexKit(VectorString, true, mode)` | Construct a kit over sources in priority order, in `"runtime"` or `"isolated"` load mode (dexllm#120). The legacy `(path)` / `(VectorString, true)` ctors stay and load in isolated mode. **All load leniently** — see below. |
+| `verifyReport()` | One row per attempted dex: `dex_id`, `name`, `valid`, `reason`, `source`, `art_open`, `art_deviations`. |
 
 **Every load in the web app is lenient** (`DexKitExt(..., lenient=true)`:
 ART-structural-equivalent verification with `VerifyInsns` off). The multi-source

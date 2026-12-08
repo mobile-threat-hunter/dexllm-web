@@ -74,6 +74,7 @@ export const session = {
   dk: null,                 // aggregated (or single-source) WasmDexKit
   originalSource: null,     // { vfs, label, slotCount, dk, dump:false }
   dumpedSources: [],        // [{ vfs, label, slotCount, dk, dump:true }]
+  mode: "runtime",          // dexllm#120 load mode of this session (load_apk)
   classes: null,            // cached dk.listClasses() as a plain array
   strings: null,            // lazy dk.listValueStrings() cache (search_symbols)
   decompiled: null,         // { cls, text } — last decompile, window moves are free
@@ -118,11 +119,26 @@ function rebuildDk() {
   if (session.dk && !aliasesOrig) { try { session.dk.delete(); } catch (_) {} }
   session.dk = null;
   if (!session.dumpedSources.length) { session.dk = session.originalSource.dk; return; }
+  session.dk = openDk([...session.dumpedSources.map(d => d.vfs), session.originalSource.vfs], session.mode);
+}
+
+// index.html openDk — dexllm#120 load mode. "runtime" loads what ART's open
+// would (a zip stops at the first classesN.dex ART cannot open; a dex ART
+// refuses, bad checksum included, is a rejected row); "isolated" judges every
+// dex on its own. Lenient either way. Throws when no source yields a dex.
+function openDk(paths, mode) {
   const VS = new Module.VectorString();
-  for (const d of session.dumpedSources) VS.push_back(d.vfs);
-  VS.push_back(session.originalSource.vfs);
-  try { session.dk = new Module.WasmDexKit(VS, true); }
+  for (const p of paths) VS.push_back(p);
+  try { return new Module.WasmDexKit(VS, true, mode); }
   finally { VS.delete(); }
+}
+
+// Rows the load left out, capped — in runtime mode that includes every dex
+// after the first one ART cannot open.
+function rejectedRows(dk, cap = 20) {
+  const out = [];
+  for (const r of dk.verifyReport()) if (!r.valid) out.push({ name: r.name, reason: r.reason });
+  return out.length > cap ? [...out.slice(0, cap), { more: out.length - cap }] : out;
 }
 
 function writeVfs(vfs, bytes) {
@@ -132,16 +148,17 @@ function writeVfs(vfs, bytes) {
   }
 }
 
-export async function loadApk(path) {
+export async function loadApk(path, mode = "runtime") {
   await ensureEngine();
   const bytes = fs.readFileSync(path);
   resetState();
   writeVfs("/input.bin", bytes);
-  const dk = new Module.WasmDexKit("/input.bin");
+  const dk = openDk(["/input.bin"], mode);
+  session.mode = mode;
   const slotCount = dk.verifyReport().length;
   session.originalSource = { vfs: "/input.bin", label: path, slotCount, dk, dump: false };
   session.dk = dk;
-  return { dexCount: dk.dexCount(), classCount: classList().length, slotCount };
+  return { mode, dexCount: dk.dexCount(), classCount: classList().length, slotCount, rejected: rejectedRows(dk) };
 }
 
 export async function addDump(path, label) {
@@ -150,10 +167,13 @@ export async function addDump(path, label) {
   const bytes = fs.readFileSync(path);
   const vfs = "/dump" + (session.dumpedSources.length + 1) + ".bin";
   writeVfs(vfs, bytes);
-  const dk = new Module.WasmDexKit(vfs);
+  // The session's mode, as dexllm.add_dumped_dexes: a dump that yields no dex
+  // in it throws here rather than being analysed around silently.
+  const dk = openDk([vfs], session.mode);
   const slotCount = dk.verifyReport().length;
   session.dumpedSources.push({ vfs, label: label || path, slotCount, dk, dump: true });
   rebuildDk();
   invalidateCaches();
-  return { dexCount: session.dk.dexCount(), classCount: classList().length, sources: session.dumpedSources.length + 1 };
+  return { mode: session.mode, dexCount: session.dk.dexCount(), classCount: classList().length,
+           sources: session.dumpedSources.length + 1, rejected: rejectedRows(session.dk) };
 }

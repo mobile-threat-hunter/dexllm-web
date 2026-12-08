@@ -14,7 +14,7 @@
      derive from it (three hand-synced ?v= sites drifted apart in the past —
      the -2 bump missed the script src and shipped a mismatched pair). -->
 <script>
-window.__DEXLLM_BUILD = "f284dbf-2";
+window.__DEXLLM_BUILD = "f284dbf-3";
 // Kick off the wasm fetch now, in parallel with the rest of this document and
 // dexllm.js. createDexllm's own fetch uses the same URL with credentials
 // "same-origin", which is exactly what as="fetch" + crossorigin (anonymous)
@@ -348,6 +348,8 @@ window.__DEXLLM_BUILD = "f284dbf-2";
       0 1px 0 var(--bg);
   }
   .dextab.bad { color:var(--bad); text-decoration:line-through; opacity:0.7; }
+  /* isolated tab for a dex the runtime load (ART's open) leaves out */
+  .dextab.artskip { box-shadow:inset 0 -2px 0 var(--warn); }
   .dextab .n {
     display:inline-block; margin-left:8px; padding:1.5px 7px;
     background:rgba(255,255,255,0.05); border-radius:999px;
@@ -2233,7 +2235,16 @@ async function loadFile(file) {
     }).catch(() => {});
 
     const t0 = performance.now();
-    dk = new Module.WasmDexKit("/input.bin");
+    // Runtime (ART's open) first. When ART would open no dex at all — the
+    // first classes.dex broken, or a bare .dex with a bad checksum — there is
+    // no runtime view to show, so load the isolated view instead and say so.
+    runtimeBlocked = null;
+    try { dk = openDk(["/input.bin"], "runtime"); }
+    catch (err) {
+      const why = describeError(err);
+      dk = openDk(["/input.bin"], "isolated");   // throws on to "load failed"
+      runtimeBlocked = why;
+    }
     const loadMs = (performance.now() - t0).toFixed(0);
     // slotCount = attempted dexes (length of verifyReport), NOT dexCount()
     // (which excludes rejected ones).
@@ -2247,17 +2258,27 @@ async function loadFile(file) {
     // Mirror to the decompile worker. We hand it a fresh copy so transferring
     // (zero-copy postMessage) doesn't detach the main thread's view.
     const workerBuf = new Uint8Array(buf);
-    wcall({ type: "load", bytes: workerBuf, label: file.name }, [workerBuf.buffer]).catch(e => {
+    wcall({ type: "load", bytes: workerBuf, label: file.name, mode: loadMode() }, [workerBuf.buffer]).catch(e => {
       console.error("worker load failed:", e); statusEl.innerHTML += " <span class='pill bad'>worker offline</span>";
     });
 
     await processCurrentDk(file.name, loadMs, { firstLoad: true });
     hideDropLoading();   // #drop is hidden now; don't leave the class behind
+    // The new file's isolated view has to be built: entering Isolated from a
+    // runtime-shaped state (viewMode reset first) runs setMode's full setup.
+    // A blocked runtime leaves only that view. A user who picked Isolated
+    // stays there; a switch this code forced goes back to Runtime once the
+    // runtime opens again — the user never picked Isolated.
+    const wantIso = runtimeBlocked !== null || (viewMode === "isolated" && !forcedIsolated);
+    forcedIsolated = runtimeBlocked !== null;
+    if (wantIso) { viewMode = "runtime"; setMode("isolated"); }
+    else if (viewMode === "isolated") setMode("runtime");
   } catch (err) {
     // Bad file, vanished file, allocation / engine fault — surface it and
     // keep the user on the drop screen (unless a newer drop owns the UI).
     if (gen !== loadGen) return;
     statusEl.innerHTML = `<span class="pill bad">load failed</span> ${describeError(err)}`;
+    renderModeToggle();   // runtimeBlocked was reset for this load
     hideDropLoading();
   }
 }
@@ -2270,16 +2291,28 @@ async function loadFile(file) {
 // way in wasm_module.cpp. The worker mirrors this on its own thread.
 function rebuildDk() {
   if (dk) { try { dk.delete(); } catch (_) {} dk = null; }
-  if (!dumpedSources.length) {
-    dk = new Module.WasmDexKit(originalSource.vfs);
-    return;
-  }
+  dk = openDk([...dumpedSources.map(d => d.vfs), originalSource.vfs], loadMode());
+}
+
+// Open a WasmDexKit over `paths` (priority order) in a dexllm#120 load mode.
+// "runtime" = what ART's open would load: a zip stops at the first
+// classesN.dex ART cannot open, so with classes2.dex broken classes3.dex is a
+// rejected row too, and a dex ART refuses (bad checksum included) is rejected.
+// Every source is its own open, as on a class path. "isolated" judges each dex
+// on its own. Both verify leniently (VerifyInsns off). Throws when no source
+// yields a dex.
+function openDk(paths, mode) {
   const VS = new Module.VectorString();
-  for (const d of dumpedSources) VS.push_back(d.vfs);
-  VS.push_back(originalSource.vfs);
-  try { dk = new Module.WasmDexKit(VS, /*lenient=*/true); }
+  for (const p of paths) VS.push_back(p);
+  try { return new Module.WasmDexKit(VS, /*lenient=*/true, mode); }
   finally { VS.delete(); }
 }
+// The aggregate's mode: runtime, unless ART would open nothing from the loaded
+// file (runtimeBlocked holds why) and only the isolated view exists.
+let runtimeBlocked = null;
+// Isolated was entered because the runtime was blocked, not by the user.
+let forcedIsolated = false;
+function loadMode() { return runtimeBlocked === null ? "runtime" : "isolated"; }
 
 // (Re)compute each source's `baseDexId` (where its dexes start in the multi-
 // source layout). Sources are walked in priority order: dumps first, then
@@ -2316,11 +2349,16 @@ async function addDumpedDex(file) {
   const t0 = performance.now();
   let slotCount;
   try {
-    const probe = new Module.WasmDexKit(vfs);
+    // Same mode as the rebuild, so the row count matches this source's rows in
+    // the aggregate. A dump ART would open nothing from fails here, as
+    // dexllm.add_dumped_dexes raises — analysing without it, unaware, is the
+    // failure the dump exists to prevent. Isolated "+ dex" still shows it.
+    const probe = openDk([vfs], loadMode());
     slotCount = probe.verifyReport().length;
     probe.delete();
   } catch (err) {
-    statusEl.innerHTML = `<span class="pill bad">dump load failed</span> ${describeError(err)}`;
+    statusEl.innerHTML = `<span class="pill bad">dump load failed</span> ${describeError(err)}` +
+      (viewMode === "runtime" ? " · switch to Isolated to inspect it" : "");
     try { Module.FS.unlink(vfs); } catch (_) {}
     vfsBytes.delete(vfs);
     return;
@@ -2329,7 +2367,7 @@ async function addDumpedDex(file) {
 
   // Mirror dump to the worker so its routing stays in sync with sources[].
   const workerBuf = new Uint8Array(buf);
-  wcall({ type: "addDump", bytes: workerBuf, label: file.name, vfs },
+  wcall({ type: "addDump", bytes: workerBuf, label: file.name, vfs, mode: loadMode() },
         [workerBuf.buffer]).catch(e => console.error("worker addDump failed:", e));
 
   try {
@@ -2356,13 +2394,13 @@ async function addDumpedDex(file) {
     // selectedDex may have shifted (dump dex_ids inserted ahead of the
     // original's): if the previously-selected tab is no longer valid, jump to
     // the first valid one.
-    if (!isolated.has(Number(selectedDex))) {
-      const first = dexInfo.find(d => d.valid && isolated.has(d.dex_id));
+    if (!isolated.has(selectedDex)) {
+      const first = dexInfo.find(d => d.isolatedOnly && d.valid && isolated.has(d.dex_id));
       selectedDex = first ? first.dex_id : selectedDex;
     }
     activateIsolatedTab(selectedDex);
     renderPanels();
-    statusEl.innerHTML = isolatedStatusHead(Number(selectedDex));
+    statusEl.innerHTML = isolatedStatusHead(selectedDex);
   }
 }
 
@@ -2383,7 +2421,7 @@ async function addIsolatedDex(file) {
   }
   let probeDk, rep;
   try {
-    probeDk = new Module.WasmDexKit(probeVfs);
+    probeDk = openDk([probeVfs], "isolated");
     rep = probeDk.verifyReport();
   } catch (err) {
     statusEl.innerHTML = `<span class="pill bad">add failed</span> ${describeError(err)}`;
@@ -2405,8 +2443,8 @@ async function addIsolatedDex(file) {
       try { Module.FS.unlink(vfs); } catch (_) {} Module.FS.writeFile(vfs, bytes);
     }
     let isoDk;
-    try { isoDk = new Module.WasmDexKit(vfs); }
-    catch (err) { console.warn("isolated isolated load failed", err); continue; }
+    try { isoDk = openDk([vfs], "isolated"); }
+    catch (err) { console.warn("isolated load failed", err); continue; }
     // Pre-populate the class list so navigateToClass cross-tab lookups can
     // find an extra without forcing a per-tab activate first.
     const cv = isoDk.listClasses();
@@ -2469,9 +2507,15 @@ async function processCurrentDk(label, loadMs, opts) {
   // off) — say so in the tooltip rather than implying a full verify.
   const vtitle = "ART-structural-equivalent verification (VerifyInsns off), " +
                  "so malformed method bodies fail per-method rather than rejecting the dex";
+  // Rejected rows name themselves: in the runtime view that includes every dex
+  // after the first one ART cannot open (dexllm#120), which Isolated shows.
+  const badList = [];
+  for (let i = 0; i < n; i++) if (!rep[i].valid) badList.push(`${rep[i].name}: ${rep[i].reason}`);
+  if (badList.length > 20) badList.splice(20, badList.length - 20, `… +${badList.length - 20} more`);
   const vpill = nbad === 0
     ? `<span class="pill ok" title="${vtitle}">verified ✓</span>`
-    : `<span class="pill bad" title="${vtitle}">${nbad}/${n} dex rejected</span>`;
+    : `<span class="pill bad" title="${escAttr(badList.join("\n") + "\n\n" + vtitle +
+        (runtimeBlocked === null ? ". Runtime loads what ART's open would; Isolated shows every dex that verifies on its own." : ""))}">${nbad}/${n} dex rejected</span>`;
 
   // Per-dex class listing — listClassesInDex returns ALL classes declared in
   // each specific dex, NOT first-wins-deduped. So a class declared in both a
@@ -2504,7 +2548,7 @@ async function processCurrentDk(label, loadMs, opts) {
   // the user's own tabs in Isolated mode and don't depend on the runtime
   // aggregate. disposeIsolated({keepExtras:true}) on the caller side keeps
   // the matching iso DexKits alive in parallel.
-  const preservedExtras = dexInfo.filter(d => d.isolatedOnly);
+  const preservedExtras = dexInfo.filter(d => d.isolatedOnly && !d.isoSource);
   dexInfo = buildDexInfo(rep, perDexCount).concat(preservedExtras);
 
   // Reverse map: class descriptor → declaring dex names. dexInfo is in
@@ -2705,6 +2749,13 @@ function dexFileName(rName, sourceLabel) {
 function renderModeToggle() {
   for (const b of document.querySelectorAll("#modetoggle .mt")) {
     b.classList.toggle("sel", b.dataset.mode === viewMode);
+    if (b.dataset.mode === "runtime") {
+      b.disabled = runtimeBlocked !== null;
+      if (b.__title == null) b.__title = b.title;
+      b.title = runtimeBlocked !== null
+        ? "No runtime view: ART would open no dex from this file — " + runtimeBlocked
+        : b.__title;
+    }
   }
   const adddex = $("#adddex");
   if (adddex) {
@@ -2723,7 +2774,10 @@ function renderModeToggle() {
 //                      not erase what the user added separately in Isolated.
 function disposeIsolated({ keepExtras = false } = {}) {
   for (const [did, iso] of [...isolated]) {
-    const isExtra = typeof did === "string";
+    // "x<N>" = the user's isolated "+ dex" additions; "i<si>.<k>" keys are the
+    // isolated view of the loaded sources (ensureIsolated), rebuilt whenever
+    // the sources change.
+    const isExtra = typeof did === "string" && did[0] === "x";
     if (keepExtras && isExtra) {
       // The tab survives, but its component result was derived against the
       // aggregate that is about to be replaced — the regular tabs recompute
@@ -2737,6 +2791,7 @@ function disposeIsolated({ keepExtras = false } = {}) {
     else         { try { Module.FS.unlink(`/iso-${did}.dex`);   } catch (_) {} }
     isolated.delete(did);
   }
+  dexInfo = dexInfo.filter(d => !d.isoSource);
   if (!keepExtras) {
     dexInfo = dexInfo.filter(d => !d.isolatedOnly);
     nextExtraKey = 1;
@@ -2744,41 +2799,85 @@ function disposeIsolated({ keepExtras = false } = {}) {
   if (Module) wcall({ type: "resetIsolated", keepExtras }).catch(e => console.error("worker resetIso:", e));
 }
 
-// Build isolated DexKits for every valid dex in dexInfo. Sync on the main
-// thread (extractDexBytes + WasmDexKit ctor are both synchronous). The worker
-// mirror is fired off concurrently and the worker's message queue serializes
-// the addIsolated against the eventual decompile request — by the time the
-// user clicks a class, the worker has its iso DexKit ready.
+// Build the isolated view. It is its own load, independent of the runtime
+// aggregate: every source (dumps first, then the original, as in runtime) is
+// opened again in dexllm#120 "isolated" mode, which judges each dex on its own,
+// and every dex that verifies gets a single-dex WasmDexKit and a tab. So with
+// classes2.dex broken, classes3.dex is a tab here even though the runtime load
+// (ART's open) stops before it. Keys are "<source>.<row>" with source "o" for
+// the loaded file and "d<N>" for /dump-N.bin — stable when a dump is added
+// ahead of the original, and never runtime dex_ids, which only describe the
+// runtime load. Sync on the main thread
+// (extractDexBytes + ctor); the worker mirror is fired concurrently and its
+// serial queue orders the addIsolated before any later decompile.
 function ensureIsolated() {
-  if (!dk) return;
-  for (const d of dexInfo) {
-    if (!d.valid) continue;
-    // Isolated-only extras (the user's "+ dex" additions made in Isolated
-    // mode) carry their own bytes — addIsolatedDex already populated the
-    // isolated map and worker. They are NOT extracted from the runtime
-    // aggregate, so skip them here. Their dex_id is a string ("x1") which
-    // `dk.extractDexBytes(int)` couldn't accept anyway.
-    if (d.isolatedOnly) continue;
-    if (isolated.has(d.dex_id)) continue;
-    let view;
-    try { view = dk.extractDexBytes(d.dex_id); }
-    catch (err) { console.warn("extractDexBytes failed for dex_id", d.dex_id, describeError(err)); continue; }
-    if (!view) continue;
-    const bytes = new Uint8Array(view);             // copy out before next wasm alloc
-    const vfs = `/iso-${d.dex_id}.dex`;
-    try { Module.FS.writeFile(vfs, bytes); } catch (_) {
-      try { Module.FS.unlink(vfs); } catch (_) {} Module.FS.writeFile(vfs, bytes);
+  if (!originalSource || dexInfo.some(d => d.isoSource)) return;
+  const sources = [...dumpedSources, originalSource];
+  const built = [];
+  for (let si = 0; si < sources.length; si++) {
+    const src = sources[si], isDump = si < dumpedSources.length;
+    const sid = isDump ? "d" + src.vfs.replace(/\D+/g, "") : "o";
+    let probe;
+    try { probe = openDk([src.vfs], "isolated"); }
+    catch (err) {
+      built.push({ dex_id: `${sid}.0`, name: src.label, valid: false, reason: describeError(err),
+        sourceLabel: src.label, tabLabel: src.label, dump: isDump, count: 0,
+        sourceIdx: -1, localDexId: -1, isolatedOnly: true, isoSource: true });
+      continue;
     }
-    let isoDk;
-    try { isoDk = new Module.WasmDexKit(vfs); }
-    catch (err) { console.warn("isolated load failed for dex_id", d.dex_id, describeError(err)); continue; }
-    isolated.set(d.dex_id, { dk: isoDk, classes: null, ioc: null, perm: null, permLoaded: false });
-    // Mirror to worker (fire-and-forget; the worker's serial queue guarantees
-    // ordering vs the later decompile message).
-    const wbytes = new Uint8Array(bytes);
-    wcall({ type: "addIsolated", bytes: wbytes, vfs, key: d.dex_id }, [wbytes.buffer])
-      .catch(e => console.error("worker addIsolated failed:", e));
+    try {
+      const rep = probe.verifyReport();
+      // The runtime rows of this source, for the "not in runtime" note — both
+      // modes walk a source the same way, so row k pairs with row k.
+      const rtRows = runtimeBlocked === null ? dexInfo.filter(d => !d.isolatedOnly && d.sourceIdx === si) : [];
+      for (let k = 0; k < rep.length; k++) {
+        const r = rep[k];
+        const key = `${sid}.${k}`;
+        const sourceLabel = rep.length > 1 ? `${src.label} · ${r.name}` : src.label;
+        const base = { dex_id: key, name: r.name, sourceLabel, tabLabel: dexFileName(r.name, src.label),
+          dump: isDump, sourceIdx: -1, localDexId: r.dex_id, isolatedOnly: true, isoSource: true };
+        if (!r.valid) { built.push({ ...base, valid: false, reason: r.reason, count: 0 }); continue; }
+        const rt = rtRows[k] && rtRows[k].name === r.name ? rtRows[k] : null;
+        let iso = isolated.get(key);
+        if (!iso) {
+          // A dex that verified but can't be extracted or re-opened still gets
+          // a row, rejected with the reason — never silently dropped.
+          const fail = (why) => built.push({ ...base, valid: false, reason: why, count: 0 });
+          let view;
+          try { view = probe.extractDexBytes(r.dex_id); }
+          catch (err) { fail("extract failed: " + describeError(err)); continue; }
+          if (!view) { fail("extract failed"); continue; }
+          const bytes = new Uint8Array(view);             // copy out before next wasm alloc
+          const vfs = `/iso-${key}.dex`;
+          try { Module.FS.writeFile(vfs, bytes); } catch (_) {
+            try { Module.FS.unlink(vfs); } catch (_) {} Module.FS.writeFile(vfs, bytes);
+          }
+          let isoDk;
+          try { isoDk = openDk([vfs], "isolated"); }
+          catch (err) {
+            try { Module.FS.unlink(vfs); } catch (_) {}
+            fail("isolated load failed: " + describeError(err));
+            continue;
+          }
+          // Class list up front: cross-tab navigation looks a class up
+          // without activating the tab first.
+          const cv = isoDk.listClasses();
+          const classes = []; for (let i = 0; i < cv.size(); i++) classes.push(cv.get(i));
+          cv.delete(); classes.sort();
+          iso = { dk: isoDk, classes, ioc: null, perm: null, permLoaded: false };
+          isolated.set(key, iso);
+          const wbytes = new Uint8Array(bytes);
+          wcall({ type: "addIsolated", bytes: wbytes, vfs, key }, [wbytes.buffer])
+            .catch(e => console.error("worker addIsolated failed:", e));
+        }
+        built.push({ ...base, valid: true, reason: "", count: iso.classes.length,
+          notInRuntime: !!(rt && !rt.valid), runtimeReason: rt && !rt.valid ? rt.reason : "" });
+      }
+    } finally { try { probe.delete(); } catch (_) {} }
   }
+  // Before the user's "+ dex" extras, so the tab strip reads sources first.
+  const firstExtra = dexInfo.findIndex(d => d.isolatedOnly);
+  if (firstExtra < 0) dexInfo.push(...built); else dexInfo.splice(firstExtra, 0, ...built);
 }
 
 // Isolated tab activation. Lazy-computes the per-tab IoC pass (~30ms for a
@@ -2884,7 +2983,11 @@ function isolatedStatusHead(did) {
     : (permTotals && permTotals.perms
         ? ` · <span class="pill bad" title="perms exercised in this dex only">${permTotals.perms} perm${permTotals.perms === 1 ? "" : "s"}</span>`
         : "");
-  return `<b>${lbl}</b> · isolated · ${cls} classes${iocPill}${permPill}`;
+  const blockPill = runtimeBlocked !== null
+    ? ` · <span class="pill bad" title="${escAttr(runtimeBlocked)}">ART opens no dex — isolated only</span>` : "";
+  const skipPill = di && di.notInRuntime
+    ? ` · <span class="pill bad" title="${escAttr(di.runtimeReason || "")}">not in runtime (ART skips)</span>` : "";
+  return `<b>${lbl}</b> · isolated · ${cls} classes${iocPill}${permPill}${skipPill}${blockPill}`;
 }
 
 // Save / restore the runtime-aggregate panel state across mode switches so
@@ -2912,6 +3015,7 @@ function restorePanels(s) {
 function setMode(newMode) {
   if (newMode !== "runtime" && newMode !== "isolated") return;
   if (viewMode === newMode) return;
+  if (newMode === "runtime" && runtimeBlocked !== null) return;   // no runtime view to show
   // Active dexkit identity is about to change — bump D-3 cache token so a
   // methodDesc cached under the previous dk's render gets evicted before
   // returning stale smali. Same for the symbol-search index.
@@ -2920,11 +3024,11 @@ function setMode(newMode) {
   if (viewMode === "runtime") runtimePanelSnap = snapshotPanels();
   viewMode = newMode;
   if (viewMode === "isolated") {
-    if (selectedDex === "all") {
-      const first = dexInfo.find(d => d.valid);
+    ensureIsolated();
+    if (!isolated.has(selectedDex)) {
+      const first = dexInfo.find(d => d.isolatedOnly && d.valid && isolated.has(d.dex_id));
       selectedDex = first ? first.dex_id : "all";
     }
-    ensureIsolated();
     activateIsolatedTab(selectedDex);
   } else {
     // Runtime has only the [all] tab. Force-snap selection back to it so a
@@ -2941,7 +3045,7 @@ function setMode(newMode) {
   renderDexBar();
   renderList($("#search").value || "");
   renderPanels();
-  if (viewMode === "isolated") statusEl.innerHTML = isolatedStatusHead(Number(selectedDex));
+  if (viewMode === "isolated") statusEl.innerHTML = isolatedStatusHead(selectedDex);
 }
 
 // The runtime status line without its pills, tracked at processCurrentDk end so
@@ -2974,7 +3078,8 @@ function renderDexBar() {
     const b = document.createElement("button");
     b.type = "button";
     const sel = (opts && "sel" in opts) ? opts.sel : key === selectedDex;
-    b.className = "dextab" + (sel ? " sel" : "") + (opts && opts.dump ? " dump" : "") + (opts && opts.bad ? " bad" : "");
+    b.className = "dextab" + (sel ? " sel" : "") + (opts && opts.dump ? " dump" : "") + (opts && opts.bad ? " bad" : "") +
+      (opts && opts.notInRuntime ? " artskip" : "");
     b.dataset.key = String(key);
     b.innerHTML = label + (opts && opts.count != null ? ` <span class="n">${opts.count}</span>` : "");
     if (opts && opts.title) b.title = opts.title;
@@ -3047,13 +3152,26 @@ function renderDexBar() {
   // dex filename (`classes.dex`, `classes2.dex`, or the user's original .dex
   // file name) — concise on the strip. The full source context lives in the
   // tooltip and in the meta line under the viewer header.
+  // Isolated tabs are the isolated load's own entries (ensureIsolated), then
+  // the user's "+ dex" extras — never the runtime rows.
   for (const d of dexInfo) {
+    if (!d.isolatedOnly) continue;
     const tab = d.tabLabel || d.sourceLabel;
     // Dump vs regular is communicated via the dashed-red `.dump` border on the
     // tab (set by makeTab via `opts.dump`); no need for an emoji prefix.
     const labelHtml = escAttr(tab);
     if (!d.valid) {
-      makeTab(labelHtml, "x-" + d.dex_id, { bad: true, title: "rejected at load: " + (d.reason || "verification failed") });
+      // Not selectable: there is no isolated DexKit behind a rejected row, and
+      // selecting it would route the tree and decompiles to the aggregate.
+      makeTab(labelHtml, "r-" + d.dex_id, { bad: true, onClick: () => {},
+        title: "rejected at load: " + (d.reason || "verification failed") });
+      continue;
+    }
+    if (d.notInRuntime) {
+      const fullCtx = (d.sourceLabel && d.sourceLabel !== tab) ? `${d.sourceLabel} — ` : "";
+      makeTab(labelHtml, d.dex_id, { count: d.count, dump: d.dump, notInRuntime: true,
+        title: `${fullCtx}not in the runtime view — ${d.runtimeReason || "ART would not open it"}. ` +
+               `Verifies on its own, so it is inspected here in isolation (${d.count} declared classes).` });
       continue;
     }
     const fullCtx = (d.sourceLabel && d.sourceLabel !== tab) ? `${d.sourceLabel} — ` : "";
@@ -7435,7 +7553,7 @@ window.addEventListener("popstate", (e) => {
     if (state.viewMode === "isolated" && state.selectedDex !== selectedDex) {
       const key = state.selectedDex;
       const dexEntryExists = isolated.has(key)
-        || dexInfo.some(d => d.dex_id === key && d.valid);
+        || dexInfo.some(d => d.isolatedOnly && d.dex_id === key && d.valid);
       if (dexEntryExists) {
         selectedDex = key;
         currentClass = null; codeLineCache = [];
