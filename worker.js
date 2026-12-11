@@ -29,6 +29,10 @@ function bootstrapModule() {
   // the first init message arrives so we know which cache-busted path to use.
   const qs = BUILD_SHA ? "?v=" + BUILD_SHA : "";
   importScripts("dexllm.js" + qs);
+  // Line owners are an aid, not the engine: without them the viewer falls
+  // back to the open class for every line, so a failed load must not take
+  // the worker down with it (importScripts is all-or-nothing).
+  try { importScripts("lineowners.js" + qs); } catch (_) { /* ownerRuns returns null */ }
   // emscripten's MODULARIZE exports `createDexllm` on `self`.
   CREATE = self.createDexllm;
 }
@@ -268,7 +272,21 @@ function handleDecompileSlice({ req, cls, sourceIdx, isolatedKey, sliceMs }) {
   }
   if (P.i < P.methods.length) return { done: false, i: P.i, n: P.methods.length };
   paced = null;
-  return { done: true, text: P.d.decompileClassJava(P.cls) };
+  const text = P.d.decompileClassJava(P.cls);
+  return { done: true, text, owners: ownerRuns(text, P.cls, P.d) };
+}
+
+// Line ownership of the text (lineowners.js), computed with the kit that
+// decompiled it — the main thread only holds the aggregate, whose copy of a
+// class a dump shadows is not the one a per-source tab shows. Sent as runs
+// ([firstLine, owner] per change) plus the member classes among them.
+function ownerRuns(text, cls, d) {
+  if (typeof computeLineOwners !== "function") return null;
+  let o;
+  try { o = computeLineOwners(text, cls, d); } catch (_) { return null; }
+  const runs = [];
+  for (let i = 0; i < o.length; i++) if (!i || o[i] !== o[i - 1]) runs.push([i, o[i]]);
+  return { runs, members: [...o.members], n: o.length };
 }
 
 function handleDecompile({ cls, sourceIdx, isolatedKey }) {

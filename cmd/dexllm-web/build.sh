@@ -16,7 +16,7 @@ root="$(cd "$here/../.." && pwd)"
 
 # Pull the deployed bundle into static/ for go:embed
 mkdir -p "$here/static"
-for f in index.html worker.js dexllm.js dexllm.wasm dexllm_logo.png; do
+for f in index.html worker.js lineowners.js dexllm.js dexllm.wasm dexllm_logo.png; do
   cp "$root/$f" "$here/static/"
 done
 

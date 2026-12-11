@@ -46,7 +46,7 @@ the biggest fetch in parallel with the rest of the document instead of after
 
 ```html
 <script>
-window.__DEXLLM_BUILD = "afd74fd-1";
+window.__DEXLLM_BUILD = "afd74fd-2";
 { const l = document.createElement("link");
   l.rel = "preload"; l.as = "fetch"; l.crossOrigin = "anonymous";
   l.href = "dexllm.wasm?v=" + window.__DEXLLM_BUILD;
@@ -290,7 +290,7 @@ the structural bar, and its tooltip says so.
 | Method | Used for |
 |---|---|
 | `decompileClassJava(cls)` | **Primary output** — full Java for a class (runs in the worker). Since dexllm v0.33 the text holds more than `cls`: proven member classes are rendered inside it (#128) and spelled `Outer.Inner` (#127), and an anonymous class constructed at exactly one site is written there as `new Base(args) { … }` (#129). |
-| `javaClassName(desc)` / `nestedMemberClasses(cls)` / `inlinedAnonymousClasses(cls)` | The engine's own oracles for that structure: how the text spells a descriptor, the members rendered inside `cls` (`{descriptor, name, flags}`), and the anonymous classes under `cls`'s `$` prefix with their one construction `site`. `computeLineOwners` in `index.html` matches the text against them so every line-context lookup (enclosing method, callers, smali sync, renames) asks which class a line belongs to — `ownerAt(lineIdx)` — instead of assuming the open class. |
+| `javaClassName(desc)` / `nestedMemberClasses(cls)` / `inlinedAnonymousClasses(cls)` | The engine's own oracles for that structure: how the text spells a descriptor, the members rendered inside `cls` (`{descriptor, name, flags}`), and the anonymous classes under `cls`'s `$` prefix with their one construction `site`. `computeLineOwners` (`lineowners.js`, shared by `worker.js` and the MCP server) matches the text against them. The worker runs it with the same kit that decompiled the text and returns the owners with it, so every line-context lookup in `index.html` (enclosing method, callers, smali sync, renames) asks which class a line belongs to — `ownerAt(lineIdx)` — instead of assuming the open class. A jump into a class rendered inside the open text glows it in place. |
 | `renderMethodSmali(methodDesc)` | The smali pane; backs the **↔ smali** toggle and the smali↔Java line sync. |
 | `decompileMethodJavaWithPc(...)` | Java with per-line PC info, used to map smali lines ↔ Java lines. |
 
