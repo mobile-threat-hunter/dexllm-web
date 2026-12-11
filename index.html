@@ -14,7 +14,7 @@
      derive from it (three hand-synced ?v= sites drifted apart in the past —
      the -2 bump missed the script src and shipped a mismatched pair). -->
 <script>
-window.__DEXLLM_BUILD = "f284dbf-3";
+window.__DEXLLM_BUILD = "afd74fd-1";
 // Kick off the wasm fetch now, in parallel with the rest of this document and
 // dexllm.js. createDexllm's own fetch uses the same URL with credentials
 // "same-origin", which is exactly what as="fetch" + crossorigin (anonymous)
@@ -1087,9 +1087,9 @@ window.__DEXLLM_BUILD = "f284dbf-3";
 <body>
 <header>
   <h1>dex<span>llm</span></h1>
-  <a class="ver" href="https://github.com/mobile-threat-hunter/dex-analyzer-for-llm/commit/f284dbf"
+  <a class="ver" href="https://github.com/mobile-threat-hunter/dex-analyzer-for-llm/commit/afd74fd"
      target="_blank" rel="noopener" title="dexllm commit this WASM was built from">
-    v0.31.1 · <code>f284dbf</code>
+    v0.36.0 · <code>afd74fd</code>
   </a>
   <!-- mode toggle: Runtime = packer-unpack workflow (multi-source, dump
        priority, [all] aggregate). Isolated = each dex as its own tab, no
@@ -1554,6 +1554,171 @@ const descToJava = d => (d.startsWith("L") && d.endsWith(";")) ? d.slice(1, -1).
 const classOfMethod = md => md.split("->")[0];   // "Lcls;->m()V" -> "Lcls;"
 const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// ── class structure in the decompiled text ──────────────────────────────────
+// Since dexllm v0.33 (#127-#129) one class's text holds more than that class:
+// its proven member classes are rendered inside it, and an anonymous class
+// constructed at exactly one site is written there as `new Base(args) {`.
+// Every line-context lookup (enclosing method, callers, smali sync, renames)
+// must ask which class a line belongs to, not assume the open class.
+// computeLineOwners matches the text against the engine's own oracles
+// (javaClassName, nestedMemberClasses, inlinedAnonymousClasses); every line
+// outside a nested or inlined body belongs to the class the text is of.
+function computeLineOwners(text, cls, dk) {
+  const lines = text.split("\n");
+  const owners = new Array(lines.length).fill(cls);
+  owners.members = new Set();        // the owners that are member classes
+  const spell = new Map();
+  const javaName = d => {
+    let s = spell.get(d);
+    if (s === undefined) { try { s = dk.javaClassName(d); } catch (_) { s = ""; } spell.set(d, s); }
+    return s;
+  };
+  // A Dalvik parameter type as a header writes it: `java.io.File`, `int[]`.
+  const PRIM = { Z: "boolean", B: "byte", S: "short", C: "char", I: "int", J: "long", F: "float", D: "double" };
+  const javaType = t => { const n = t.lastIndexOf("[") + 1, b = t.slice(n); return (PRIM[b] || javaName(b)) + "[]".repeat(n); };
+  const members = new Map();
+  const membersOf = c => {
+    if (!members.has(c)) { let a = []; try { a = dk.nestedMemberClasses(c); } catch (_) {} members.set(c, a); }
+    return members.get(c);
+  };
+  let anon = [];
+  try { anon = dk.inlinedAnonymousClasses(cls); } catch (_) {}
+  // One the writer declined is spelled as a plain `new Outer$1(` instead.
+  anon = anon.filter(a => !text.includes("new " + javaName(a.descriptor) + "("))
+    .map(a => {
+      const [siteCls, rest = ""] = a.site.split("->");
+      const params = rest.slice(rest.indexOf("(") + 1, rest.indexOf(")")).match(/\[*(?:L[^;]*;|[ZBSCIJFD])/g) || [];
+      return { descriptor: a.descriptor, base: a.base, site: a.site, siteCls, siteName: rest.split("(")[0],
+               siteParams: params.map(javaType).join(","), used: false };
+    });
+  if (!anon.length && !membersOf(cls).length) return owners;
+
+  const simpleOf = d => d.slice(1, -1).split("/").pop().split("$").pop();
+  // A constructor header names the class by its simple name when rendered
+  // inside its outer, by its whole last segment (`A$B`) when opened alone.
+  const ctorName = (c, n) => n === simpleOf(c) || n === c.slice(1, -1).split("/").pop();
+  // Several bodies built in one method from one base: match each header to
+  // its class by bytecode, not by name order (DAD may reorder branches). A
+  // statement's pcMap offset ends it, so the `<init>` invokes of the bodies
+  // written in it lie between the previous offset and its own, in text order.
+  const sitePc = new Map();
+  const bySiteOffset = (cands, localLine) => {
+    const site = cands[0].site;
+    let sp = sitePc.get(site);
+    if (!sp) {
+      sp = { line: new Map(), init: new Map(), offs: [] };
+      try {
+        for (const e of dk.decompileMethodJavaWithPc(site).pcMap) {
+          sp.line.set(e.line, Math.max(sp.line.get(e.line) ?? -1, e.offset));
+          sp.offs.push(e.offset);
+        }
+        for (const cs of dk.findCallSitesFromMethod(site)) {
+          const [c, m = ""] = cs.callee.split("->");
+          if (m.startsWith("<init>(") && cs.offset >= 0 && !sp.init.has(c)) sp.init.set(c, cs.offset);
+        }
+      } catch (_) {}
+      sitePc.set(site, sp);
+    }
+    // `}).on("x", new Y() {` continues a statement: its offset is the head's
+    // (inline bodies carry no offsets of the site method).
+    let l = localLine;
+    while (l > 0 && !sp.line.has(l)) l--;
+    if (l <= 0) return null;
+    const hi = sp.line.get(l);
+    const lo = Math.max(-1, ...sp.offs.filter(o => o < hi));
+    const inWin = cands.filter(c => { const o = sp.init.get(c.descriptor); return o !== undefined && o > lo && o <= hi; })
+      .sort((a, b) => sp.init.get(a.descriptor) - sp.init.get(b.descriptor));
+    return inWin.find(c => !c.used) || inWin[0] || null;
+  };
+  // Strip string / char literals and line comments so braces inside them don't count.
+  const code = l => l.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""').replace(/\/\/.*$/, "");
+  // depth: the brace depth the frame closes at; its members sit at depth + 1.
+  const stack = [{ cls, depth: 0, method: null }];
+  let depth = 0;
+  for (let i = 0; i < lines.length; i++) {
+    let c = code(lines[i]);
+    // `}).on("x", new Y() {` closes one inline body and opens the next: the
+    // leading closers end their frames before the line is matched.
+    const lead = c.match(/^\s*\}/);
+    if (lead && /\{\s*$/.test(c) && stack.length > 1) {
+      depth--;
+      c = c.replace(/^\s*\}/, " ");
+      while (stack.length > 1 && depth <= stack[stack.length - 1].depth) stack.pop();
+    }
+    const top = stack[stack.length - 1];
+    if (depth === top.depth + 1 && /\S/.test(c) && !/[;}]\s*$/.test(c) && !/^\s*[{@]/.test(c)) {
+      // A member-level line that is not a field: a method header (DAD puts
+      // the `{` on the next line), or `static` for the class initializer.
+      if (/^\s*static\s*$/.test(c)) { top.method = "<clinit>"; top.methodLine = i; top.params = ""; }
+      else {
+        // `[mods] [Type] name(` — R8 synthetics carry "-"; no return type
+        // before the name makes it a constructor.
+        const m = c.match(/^\s*((?:(?:public|private|protected|static|final|abstract|synchronized|native|synthetic|bridge|varargs|strictfp|constructor)\s+)*)([^(]*?)([A-Za-z_$][\w$-]*)\s*\(/);
+        if (m) {
+          top.method = !m[2].trim() && ctorName(top.cls, m[3]) ? "<init>" : m[3];
+          top.methodLine = i;
+          // parameter types tell overloads apart (`load(java.io.File p3)`)
+          const ps = c.slice(c.indexOf("(", m.index + m[0].length - 1) + 1).replace(/\).*$/, "").trim();
+          top.params = ps ? ps.split(",").map(x => x.trim().replace(/\s+\S+$/, "")).join(",") : "";
+        }
+      }
+    }
+    let opened = null;
+    if (/\{\s*$/.test(c)) {
+      // member header: `[mods] class|interface|enum Name ... {`
+      // (DAD writes an annotation type as `interface annotation Name`)
+      const hm = c.match(/^\s*(?:(?:public|private|protected|static|final|abstract|synthetic|strictfp)\s+)*(?:(?:class|interface|enum|annotation)\s+)+([A-Za-z_$][\w$]*)/);
+      // Only at member level, and never under the name of a class it would
+      // sit inside (the engine does not nest that one: Java rejects it).
+      if (hm && depth === top.depth + 1 && !stack.some(f => simpleOf(f.cls) === hm[1])) {
+        const m = membersOf(top.cls).find(x => x.name === hm[1]);
+        if (m) { opened = { cls: m.descriptor, anon: false }; owners.members.add(m.descriptor); }
+      }
+      if (!opened) {
+        // anonymous: `new X(args) {` — the `{` right after the `)` closing
+        // that `new`'s own argument list (so `if (f(new X())) {` is not one)
+        const re = /\bnew\s+([A-Za-z_$][\w$.]*)\s*\(/g;
+        let mm, hit = null;
+        while ((mm = re.exec(c))) {
+          let p = re.lastIndex, n = 1;
+          for (; p < c.length && n; p++) { if (c[p] === "(") n++; else if (c[p] === ")") n--; }
+          if (!n && /^\s*\{\s*$/.test(c.slice(p))) hit = mm;
+        }
+        if (hit) {
+          // Unused candidates first; DAD can write one construction site on
+          // several branches, so the same class's body may recur.
+          const fits = x => x.siteCls === top.cls && x.siteName === top.method &&
+            (top.params == null || x.siteParams === top.params) && javaName(x.base) === hit[1];
+          const all = anon.filter(fits);
+          // The method text starts with a blank line: its header is line 2.
+          const a = (all.length > 1 && top.methodLine != null && bySiteOffset(all, i - top.methodLine + 2)) ||
+                    all.find(x => !x.used) || all[0];
+          if (a) { a.used = true; opened = { cls: a.descriptor, anon: true }; }
+        }
+      }
+    }
+    owners[i] = opened && !opened.anon ? opened.cls : top.cls;
+    const before = depth;
+    for (const ch of c) { if (ch === "{") depth++; else if (ch === "}") depth--; }
+    if (opened) stack.push({ cls: opened.cls, depth: before, anon: opened.anon, method: null });
+    // The line that closes a frame keeps the frame's owner, except an
+    // anonymous body's `});` / `}.start();` tail: that is the enclosing
+    // statement, so it belongs to the class around the body.
+    while (stack.length > 1 && depth <= stack[stack.length - 1].depth) {
+      const f = stack.pop();
+      if (f.anon && /^\s*\}\s*\S/.test(c)) owners[i] = stack[stack.length - 1].cls;
+    }
+  }
+  return owners;
+}
+// Owners of the open class's text (codeLineCache's lines; renames never add
+// lines). Set alongside rawCodeCache; an index past it is the open class's.
+let codeLineOwners = { cls: null, owners: [] };
+function ownerAt(lineIdx) {
+  if (codeLineOwners.cls !== currentClass) return currentClass;
+  return codeLineOwners.owners[lineIdx] || currentClass;
+}
+
 // ── user renames (display-level) ─────────────────────────────────────────────
 // Analyst-assigned names for obfuscated classes / methods / fields. This is a
 // DISPLAY mapping only: every engine query keeps using original descriptors.
@@ -1595,6 +1760,29 @@ function displayClassDesc(desc) {
   return "L" + prefix + segs.join("$") + ";";
 }
 function displayDotted(desc)      { return descToJava(displayClassDesc(desc)); }
+// The text spells a proven member class `a.b.Outer.Inner` (dexllm#127) — the
+// engine decides which `$` reads as `.`, so ask it. Cached per engine instance.
+const _spelledCache = new WeakMap();
+function spelledJava(desc) {
+  const dk = typeof activeQueryDk === "function" ? activeQueryDk() : null;
+  if (!dk || !dk.javaClassName) return descToJava(desc);
+  let m = _spelledCache.get(dk);
+  if (!m) { m = new Map(); _spelledCache.set(dk, m); }
+  let v = m.get(desc);
+  if (v === undefined) {
+    try { v = dk.javaClassName(desc); } catch (_) { v = descToJava(desc); }
+    m.set(desc, v);
+  }
+  return v;
+}
+// displayDotted with the engine's separators: `a.b.New.Inner`.
+function displaySpelled(desc) {
+  const sp = spelledJava(desc), body = desc.slice(1, -1);
+  if (sp.length !== body.length) return displayDotted(desc);    // java.lang drops its package
+  const seps = [];
+  for (let i = 0; i < body.length; i++) if (body[i] === "/" || body[i] === "$") seps.push(sp[i]);
+  return displayClassDesc(desc).slice(1, -1).split(/[\/$]/).map((g, k) => (k ? seps[k - 1] : "") + g).join("");
+}
 function displayBare(desc) {       // "C$I" part with renames, no package
   const b = displayClassDesc(desc).slice(1, -1);
   return b.slice(b.lastIndexOf("/") + 1);
@@ -1619,15 +1807,28 @@ function origMember(cls, kind, displayName) {
   return null;
 }
 // Reverse: displayed dotted FQN -> original descriptor. Falls back to a
-// '$'-prefix walk so UNRENAMED inners shown under a renamed outer
-// ("a.b.D$1") still resolve to their original descriptor ("La/b/C$1;").
+// prefix walk so UNRENAMED inners shown under a renamed outer ("a.b.D$1",
+// or "a.b.D.Inner" for a member) still resolve ("La/b/C$1;", "La/b/C$Inner;").
 function origDottedToDesc(dotted) {
   const hit = _dottedDisplayToDesc.get(dotted);
   if (hit) return hit;
-  let i = dotted.length;
-  while ((i = dotted.lastIndexOf("$", i - 1)) > 0) {
+  for (let i = dotted.length; (i = Math.max(dotted.lastIndexOf("$", i - 1), dotted.lastIndexOf(".", i - 1))) > 0; ) {
     const pre = _dottedDisplayToDesc.get(dotted.slice(0, i));
-    if (pre) return pre.slice(0, -1) + dotted.slice(i) + ";";
+    if (pre) return pre.slice(0, -1) + "$" + dotted.slice(i + 1).replace(/\./g, "$") + ";";
+  }
+  return null;
+}
+// A dotted class name as the text spells it -> descriptor, checked against
+// the engine: a member reads `a.b.Outer.Inner`, so a trailing dot may stand
+// for `$`. Renamed names reverse-map first. null when no class matches.
+function dottedToDesc(dotted, useDk) {
+  const mapped = origDottedToDesc(dotted);
+  if (mapped && useDk.locateClassDex(mapped) >= 0) return mapped;
+  const parts = dotted.split(".");
+  for (let k = parts.length; k >= 1; k--) {
+    const desc = "L" + parts.slice(0, k).join("/") +
+      (k < parts.length ? "$" + parts.slice(k).join("$") : "") + ";";
+    if (useDk.locateClassDex(desc) >= 0) return desc;
   }
   return null;
 }
@@ -1666,6 +1867,7 @@ function rebuildRenameMaps() {
   _simpleDisplayToDesc = new Map();
   for (const [desc, nn] of renameStore.classes) {
     _dottedDisplayToDesc.set(displayDotted(desc), desc);
+    _dottedDisplayToDesc.set(displaySpelled(desc), desc);
     const arr = _simpleDisplayToDesc.get(nn) || [];
     arr.push(desc);
     _simpleDisplayToDesc.set(nn, arr);
@@ -1718,19 +1920,19 @@ function loadRenames(key) {
 //   M2  `this.name(` / `OwnFQN.name(`          (own class view only)
 //   F1  field decl `name;` / `name =`          (own class view only)
 //   F2  `this.name` / `OwnFQN.name`            (own class view only)
-//   C1  exact dotted FQN of every renamed class (corpus-wide; longest first)
+//   M3/F3 `Outer.this.name` — an enclosing class's member, from a nested or
+//       inlined body
+//   C1  exact dotted FQN of every renamed class (corpus-wide; longest first),
+//       in both spellings: `a.b.C$I` and the member form `a.b.C.I`
 //   C2  renamed-outer prefix before '$' (inner-class propagation)
 //   C3  bare own simple name (class header / constructor lines)
+// "Own class" is per line: a member class rendered inside the open one, or an
+// anonymous class inlined into it, owns its own lines (see ownerAt), so the
+// tiers run per run of lines with one owner.
 // String literals are NEVER substituted — string-xref and the IoC pipeline
 // depend on literal integrity — so tiers run per non-string segment.
 const _STR_SEG_RE = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g;
-function applyRenames(text, cls) {
-  if (!renameCount()) return text;
-  const subs = [];
-  const push = (re, map) => subs.push([re, (m, g) => map.get(g)]);
-
-  // member tiers (own class only)
-  const ownDotted = descToJava(cls);
+function _memberRenameMaps(cls) {
   const mMap = new Map(), fMap = new Map();
   for (const [k, v] of renameStore.methods) {
     if (k.startsWith(cls + "->")) mMap.set(k.slice(cls.length + 2), v);
@@ -1738,19 +1940,40 @@ function applyRenames(text, cls) {
   for (const [k, v] of renameStore.fields) {
     if (k.startsWith(cls + "->")) fMap.set(k.slice(cls.length + 2), v);
   }
+  return { mMap, fMap };
+}
+// The substitution tiers for lines owned by `own` in the text of `cls`.
+// `owners`: every class owning a line of that text; `members`: those that are
+// member classes (their header and constructor carry the simple name).
+function _renameSubs(own, cls, owners, members) {
+  const subs = [];
+  const push = (re, map) => subs.push([re, (m, g) => map.get(g)]);
+  const fqnAlt = (c) => [...new Set([descToJava(c), spelledJava(c)])].map(escRe).join("|");
+
+  // member tiers (own class only). A bare `this.` — never the `this` of
+  // `Outer.this.`, which reaches the enclosing class's member (M3/F3).
+  const { mMap, fMap } = _memberRenameMaps(own);
   if (mMap.size) {
     const alt = "(" + [...mMap.keys()].map(escRe).join("|") + ")";
     // Unqualified `name(` is only ever a declaration in DAD output (calls are
     // always receiver-qualified); '@' excluded so annotations survive.
     push(new RegExp("(?<![\\w$.@])" + alt + "(?=\\s*\\()", "g"), mMap);
-    push(new RegExp("(?<=(?:this|" + escRe(ownDotted) + ")\\.)" + alt + "(?=\\s*\\()", "g"), mMap);
+    push(new RegExp("(?<=(?:(?<![\\w$.])this|" + fqnAlt(own) + ")\\.)" + alt + "(?=\\s*\\()", "g"), mMap);
   }
   if (fMap.size) {
     const alt = "(" + [...fMap.keys()].map(escRe).join("|") + ")";
     // Unqualified bare name = declaration. Excluding a following '.' keeps
     // single-letter package segments ("a.b.C") out of a field tier's reach.
     push(new RegExp("(?<![\\w$.@])" + alt + "(?![\\w$.]|\\s*\\()", "g"), fMap);
-    push(new RegExp("(?<=(?:this|" + escRe(ownDotted) + ")\\.)" + alt + "(?![\\w$(])", "g"), fMap);
+    push(new RegExp("(?<=(?:(?<![\\w$.])this|" + fqnAlt(own) + ")\\.)" + alt + "(?![\\w$(])", "g"), fMap);
+  }
+  // `Outer.this.name` inside a nested / inlined body (M3/F3)
+  for (const o of owners) {
+    if (o === own) continue;
+    const maps = _memberRenameMaps(o);
+    const lb = "(?<=(?:" + fqnAlt(o) + ")\\.this\\.)";
+    if (maps.mMap.size) push(new RegExp(lb + "(" + [...maps.mMap.keys()].map(escRe).join("|") + ")(?=\\s*\\()", "g"), maps.mMap);
+    if (maps.fMap.size) push(new RegExp(lb + "(" + [...maps.fMap.keys()].map(escRe).join("|") + ")(?![\\w$(])", "g"), maps.fMap);
   }
 
   // class tiers (corpus-wide)
@@ -1758,6 +1981,8 @@ function applyRenames(text, cls) {
   for (const desc of renameStore.classes.keys()) {
     const from = descToJava(desc), to = displayDotted(desc);
     if (from !== to) cMap.set(from, to);
+    const sFrom = spelledJava(desc), sTo = displaySpelled(desc);
+    if (sFrom !== sTo) cMap.set(sFrom, sTo);
   }
   if (cMap.size) {
     const alt = "(" + [...cMap.keys()].sort((a, b) => b.length - a.length).map(escRe).join("|") + ")";
@@ -1765,16 +1990,26 @@ function applyRenames(text, cls) {
     push(new RegExp("(?<![\\w$.])" + alt + "(?=\\$)", "g"), cMap);      // C2 inner propagation
   }
   // C3: bare own simple name (header "class C", ctor "C(") — only in own view.
-  {
-    const bare = cls.slice(1, -1).slice(cls.slice(1, -1).lastIndexOf("/") + 1);
-    const bareTo = displayBare(cls);
+  // A member rendered inside its outer is written by its simple name.
+  if (own === cls || members.has(own)) {
+    const b = own.slice(1, -1);
+    const bare = own === cls ? b.slice(b.lastIndexOf("/") + 1) : b.slice(b.lastIndexOf("$") + 1);
+    const bareTo = own === cls ? displayBare(own) : displayClassSimple(own);
+    // Only where the class names itself — its header and its constructor
+    // headers (no return type): R8 members share names with fields and
+    // methods (`class b { Method b; }`), which must keep theirs.
     if (bare !== bareTo) {
       const map = new Map([[bare, bareTo]]);
-      push(new RegExp("(?<![\\w$.])(" + escRe(bare) + ")(?![\\w$.])", "g"), map);
+      const b = escRe(bare);
+      push(new RegExp("(?<=\\b(?:class|interface|enum|annotation)\\s+)(" + b + ")(?![\\w$.])", "g"), map);
+      push(new RegExp("(?<=^\\s*(?:(?:public|private|protected|static|final|synthetic|varargs|strictfp|constructor)\\s+)*)(" +
+        b + ")(?=\\s*\\()", "gm"), map);
     }
   }
+  return subs;
+}
+function _runRenameSubs(text, subs) {
   if (!subs.length) return text;
-
   // Run all tiers on every non-string segment.
   const run = (seg) => {
     for (const [re, fn] of subs) seg = seg.replace(re, fn);
@@ -1789,6 +2024,21 @@ function applyRenames(text, cls) {
   }
   out.push(run(text.slice(last)));
   return out.join("");
+}
+function applyRenames(text, cls) {
+  if (!renameCount()) return text;
+  const lo = codeLineOwners.cls === cls ? codeLineOwners.owners : null;
+  if (!lo || lo.every(o => o === cls)) return _runRenameSubs(text, _renameSubs(cls, cls, new Set([cls]), new Set()));
+  const ownerSet = new Set(lo), subsOf = new Map();
+  const lines = text.split("\n"), out = [];
+  for (let i = 0, start = 0; i <= lines.length; i++) {
+    if (i < lines.length && (lo[i] || cls) === (lo[start] || cls)) continue;
+    const own = lo[start] || cls;
+    if (!subsOf.has(own)) subsOf.set(own, _renameSubs(own, cls, ownerSet, lo.members || new Set()));
+    out.push(_runRenameSubs(lines.slice(start, i).join("\n"), subsOf.get(own)));
+    start = i;
+  }
+  return out.join("\n");
 }
 
 // Re-render the open class from its cached raw text (rename commit / import).
@@ -4727,7 +4977,9 @@ function receiverClassOf(line, name, lineIdx) {
   const lastSeg = path.split(".").pop();
   // The on-screen path may be a RENAMED dotted name — map it back to the
   // engine's descriptor first; naive dot→slash conversion only as fallback.
-  if (/^[A-Z]/.test(lastSeg)) return origDottedToDesc(path) || "L" + path.replace(/\./g, "/") + ";";
+  // `Outer.this.m(` from a nested / inlined body: Outer's method.
+  if (path.endsWith(".this")) return dottedToDesc(path.slice(0, -5), activeQueryDk());
+  if (/^[A-Z]/.test(lastSeg)) return dottedToDesc(path, activeQueryDk()) || "L" + path.replace(/\./g, "/") + ";";
   // Variable receiver (`builder.build()`) — its declared type would need a
   // reverse scan. The smali path (invoke-*) already resolves these exactly
   // whenever the call is in bytecode, so this fallback is only reached for
@@ -5155,12 +5407,29 @@ function narrowFieldsByReceiver(accesses, line, fieldName, currentCls) {
     return byReg.length ? byReg : accesses.filter(a => !a.isStatic);
   }
   if (recv === "this") return accesses.filter(a => a.descriptor.startsWith(currentCls + "->"));
-  if (/^[A-Z]/.test(recv.split(".").pop())) {
+  // `Outer.this.f` (nested / inlined body), or a static `a.b.Outer.Inner.f`.
+  const dotted = recv.endsWith(".this") ? recv.slice(0, -5) : recv;
+  if (/^[A-Z]/.test(dotted.split(".").pop()) || dotted !== recv) {
     // On-screen receiver may be a renamed dotted class — reverse-map first.
-    const cls = origDottedToDesc(recv) || "L" + recv.replace(/\./g, "/") + ";";
-    return accesses.filter(a => a.descriptor.startsWith(cls + "->"));
+    const cls = dottedToDesc(dotted, activeQueryDk());
+    return accesses.filter(a => _isClassSpelled(a.descriptor.split("->")[0], cls, dotted));
   }
   return [];
+}
+
+// Is `c` the class the text spells `dotted` (resolved to `cls` when it is in
+// the dex)? A framework member reads `android.view.View.MeasureSpec` — not
+// in the dex, so compare against the engine's spelling of the candidate.
+function _isClassSpelled(c, cls, dotted) {
+  if (cls) return c === cls;
+  return descToJava(c) === dotted || spelledJava(c) === dotted || displaySpelled(c) === dotted;
+}
+
+// `Outer.this.` right before column `at` (a nested / inlined body reaching
+// its outer instance) -> Outer's descriptor; null otherwise.
+function outerThisClassAt(line, at) {
+  const m = line.slice(0, at).match(/([A-Za-z_$][\w$.]*)\.this\s*\.\s*$/);
+  return m ? dottedToDesc(m[1], activeQueryDk()) : null;
 }
 
 function navigateToFieldDeclFromUsage(currentCls, lineIdx, fieldName, anchor) {
@@ -5333,17 +5602,21 @@ function resolveTypeDescriptor(line, tokenText, tokenIdx, useDk) {
     scan = p + 1;
   }
   if (parts.length > 1) {
-    // On-screen dotted path may carry RENAMED segments — reverse-map before
-    // the naive dot→slash conversion (which only fits original names).
-    const mapped = origDottedToDesc(parts.join("."));
-    if (mapped && useDk.locateClassDex(mapped) >= 0) return mapped;
-    const desc = "L" + parts.join("/") + ";";
-    if (useDk.locateClassDex(desc) >= 0) return desc;
+    // On-screen dotted path may carry RENAMED segments, and a member class
+    // reads `Outer.Inner` — dottedToDesc handles both.
+    const desc = dottedToDesc(parts.join("."), useDk);
+    if (desc) return desc;
   }
   // A renamed class shows its bare display simple only inside its OWN view
   // (header/ctor lines) — so an unqualified renamed token means currentClass.
   if (currentClass && displayBare(currentClass) === tokenText
       && useDk.locateClassDex(currentClass) >= 0) return currentClass;
+  // A member class rendered inside the open one is headed by its simple name.
+  if (codeLineOwners.cls === currentClass && codeLineOwners.owners.members) {
+    for (const m of codeLineOwners.owners.members) {
+      if (displayClassSimple(m) === tokenText || m.slice(m.lastIndexOf("$") + 1, -1) === tokenText) return m;
+    }
+  }
   // Single token: try same package as current class, then suffix-search.
   if (currentClass) {
     const pkg = currentClass.replace(/[^\/]+;$/, "");      // "Lpkg/sub/"
@@ -6141,9 +6414,10 @@ function _methodHeaderLine(fromLineIdx, methodSimpleName) {
   const re = new RegExp(
     "\\b" + methodSimpleName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*\\("
   );
+  const own = ownerAt(fromLineIdx);
   for (let i = fromLineIdx; i >= 0; i--) {
     const line = codeLineCache[i];
-    if (!line) continue;
+    if (!line || ownerAt(i) !== own) continue;
     if (!/^\s*(public|private|protected|static|final|abstract|synchronized|native)\b/.test(line)) continue;
     if (re.test(line)) return i;
   }
@@ -6166,9 +6440,12 @@ function _methodLocalLineFor(methodDesc, codeLineIdx) {
   // walkback then matches `<modifier-prefix> classSimple(`. For <clinit>,
   // the modifier is "static" so the regular walk catches it correctly.
   // The on-screen text carries RENAMED names (headers included), so walk
-  // with the display form of both the class simple and the method name.
+  // with the display form of both the class simple and the method name. A
+  // member rendered inside the open class is headed by its simple name.
+  const nested = codeLineOwners.cls === currentClass && codeLineOwners.owners.members &&
+    codeLineOwners.owners.members.has(cls);
   const viewName = (dexName === "<init>" || dexName === "<clinit>")
-    ? displayBare(cls) : displayMember(cls, "m", dexName);
+    ? (nested ? displayClassSimple(cls) : displayBare(cls)) : displayMember(cls, "m", dexName);
   const headerLine = _methodHeaderLine(codeLineIdx, viewName);
   if (headerLine < 0) return { localLine: -1, headerLine: -1, dexName, classSimple };
   // DAD's DecompileMethod source begins with a leading "\n" — its Writer
@@ -6317,26 +6594,36 @@ function _countJavaHeaderParams(line) {
 // extracts the method's visible name + param count, and picks the dex
 // descriptor whose proto matches by arity. Falls back to first-name-match
 // when arity disambiguation has only one candidate or none.
+// True when the header line declares `name` with no return type before it:
+// DAD's constructor shape. `void a()` in class `a` is a method.
+function _isCtorHeader(line, name) {
+  const at = line.search(new RegExp("(?<![\\w$-])" + escRe(name) + "\\s*\\("));
+  if (at < 0) return false;
+  return !line.slice(0, at)
+    .replace(/\b(public|private|protected|static|final|synchronized|native|synthetic|bridge|varargs|strictfp|constructor)\b/g, "")
+    .trim();
+}
+// Dex-side method names a class-view header name stands for. The header may
+// show a RENAMED display name — reverse-map it in. DAD writes a constructor
+// `Name(` with Name the descriptor's last segment, or its simple name when the
+// class is a member rendered inside its outer (dexllm#128), renamed or not.
+function _headerDexNames(cls, mname, headerLine) {
+  const b = cls.slice(1, -1), seg = b.slice(b.lastIndexOf("/") + 1);
+  const ctorNames = [seg, seg.slice(seg.lastIndexOf("$") + 1), displayBare(cls), displayClassSimple(cls)];
+  if (ctorNames.includes(mname) && (headerLine == null || _isCtorHeader(headerLine, mname))) {
+    return ["<init>", "<clinit>"];
+  }
+  const origName = origMember(cls, "m", mname);
+  return origName && origName !== mname ? [mname, origName] : [mname];
+}
+
 function _findMethodDescForSync(cls, codeLineIdx, useDk) {
   const mname = findEnclosingMethodName(codeLineIdx);
   if (!mname) return null;
-  const classSimple = (cls.match(/\/?([A-Za-z_$][\w$]*);$/) || ["", ""])[1];
-  // Candidate dex names — match DAD's class-view emission rules. The header
-  // text the walkback captured may be a RENAMED display name; the dex-side
-  // descriptors only know the original, so reverse-map it in as a candidate.
-  const candidates = [mname];
-  const origName = origMember(cls, "m", mname);
-  if (origName && origName !== mname) candidates.push(origName);
-  // DAD writes constructors as `ClassName(...)` and static initializers as
-  // `static ClassName()` — the captured identifier in both is the class
-  // simple name, so a single check covers both. A literal `mname === "static"`
-  // branch existed earlier but was unreachable: findEnclosingMethodName picks
-  // the LAST identifier before `(`, which for `static ClassName()` is
-  // `ClassName`, never `static`. A renamed class's ctor header shows the
-  // DISPLAY simple name, so compare against that too.
-  if (mname === classSimple || mname === displayBare(cls)) candidates.push("<init>", "<clinit>");
   // Share the header walkback with the rest of the block.
   const headerLineIdx = _methodHeaderLine(codeLineIdx, mname);
+  // Candidate dex names — match DAD's class-view emission rules.
+  const candidates = _headerDexNames(cls, mname, headerLineIdx >= 0 ? codeLineCache[headerLineIdx] : null);
   const javaParams = headerLineIdx >= 0 ? _countJavaHeaderParams(codeLineCache[headerLineIdx]) : -1;
   const ms = useDk.listClassMethods(cls);
   const matches = [];
@@ -6368,7 +6655,7 @@ function _findMethodDescForSync(cls, codeLineIdx, useDk) {
 function syncSmaliFromCodeLine(codeLineIdx) {
   if (!smaliSync.enabled || !currentClass) return;
   const useDk = activeQueryDk();
-  const methodDesc = _findMethodDescForSync(currentClass, codeLineIdx, useDk);
+  const methodDesc = _findMethodDescForSync(ownerAt(codeLineIdx), codeLineIdx, useDk);
   if (!methodDesc) return;
   const { localLine: methodLocalLine, headerLine, dexName } =
     _methodLocalLineFor(methodDesc, codeLineIdx);
@@ -6447,9 +6734,11 @@ $("#smali").addEventListener("click", (e) => {
 // a method-header line. We then resolve the full descriptor via
 // listClassMethods, since DAD's text emits only the simple name.
 function findEnclosingMethodName(lineIdx) {
+  // Lines of a nested / inlined class are not this method's (ownerAt).
+  const own = ownerAt(lineIdx);
   for (let i = lineIdx; i >= 0; i--) {
     const line = codeLineCache[i];
-    if (!line) continue;
+    if (!line || ownerAt(i) !== own) continue;
     if (!/^\s*(public|private|protected|static|final|abstract|synchronized|native)\b/.test(line)) continue;
     if (!line.includes("(")) continue;
     // Capture `name(` — the LAST identifier before `(` is the method name
@@ -6465,16 +6754,10 @@ function findEnclosingMethodDescriptor(cls, lineIdx, useDk) {
   const mname = findEnclosingMethodName(lineIdx);
   if (!mname) return null;
   // DAD writes constructors using the class simple name; dex/dexkit names
-  // them `<init>`. Same for static initializers (DAD: "static", dex: `<clinit>`).
-  // Build a list of candidate dex-side names to match the visible source name.
-  const simpleCls = (cls.match(/\/?([A-Za-z_$][\w$]*);$/) || ["", ""])[1];
-  const candidates = [mname];
-  // The visible header may carry a RENAMED name; dex descriptors only know
-  // the original — reverse-map it in. Same for a renamed class's ctor header.
-  const origName = origMember(cls, "m", mname);
-  if (origName && origName !== mname) candidates.push(origName);
-  if (mname === simpleCls || mname === displayBare(cls)) candidates.push("<init>");
-  if (mname === "static")  candidates.push("<clinit>");
+  // them `<init>` (see _headerDexNames).
+  const headerLineIdx = _methodHeaderLine(lineIdx, mname);
+  const candidates = _headerDexNames(cls, mname, headerLineIdx >= 0 ? codeLineCache[headerLineIdx] : null)
+    .filter(n => n !== "<clinit>");
   const ms = useDk.listClassMethods(cls);
   let desc = null;
   for (let i = 0; i < ms.size() && !desc; i++) {
@@ -6538,9 +6821,10 @@ function narrowInvokesByReceiver(matches, line, name, currentCls) {
     return byReg.length ? byReg : matches.filter(iv => !iv.isStatic);
   }
   if (recv === "this") return matches.filter(iv => iv.descriptor.startsWith(currentCls + "->"));
-  if (/^[A-Z]/.test(recv.split(".").pop())) {
-    const cls = "L" + recv.replace(/\./g, "/") + ";";
-    return matches.filter(iv => iv.descriptor.startsWith(cls + "->"));
+  const dotted = recv.endsWith(".this") ? recv.slice(0, -5) : recv;
+  if (/^[A-Z]/.test(dotted.split(".").pop()) || dotted !== recv) {
+    const cls = dottedToDesc(dotted, activeQueryDk());
+    return matches.filter(iv => _isClassSpelled(iv.descriptor.split("->")[0], cls, dotted));
   }
   return [];
 }
@@ -6766,6 +7050,8 @@ function isCtorDeclaration(line, tokenText, tokenIdx, currentCls) {
       tokenText !== disp && !disp.endsWith("$" + tokenText)) return false;
   const after = line.slice(tokenIdx + tokenText.length);
   if (!/^\s*\(/.test(after)) return false;
+  // `void a()` inside class `…$a` is a method: a constructor has no return type.
+  if (!_isCtorHeader(line, tokenText)) return false;
   // Constructors can be DEFAULT-access — DAD emits them with no modifier at
   // all (e.g. `AppChooser$1(a2dp.Vol.AppChooser p1)` for a synthetic inner
   // class ctor). So unlike isMethodDeclaration (which requires a leading
@@ -6785,7 +7071,16 @@ function isCtorDeclaration(line, tokenText, tokenIdx, currentCls) {
 // is the simple class name, and locateAndGlow lands on the constructor line.
 function navigateToConstructor(name, lineIdx, anchor) {
   const useDk = activeQueryDk();
-  const callerDesc = findEnclosingMethodDescriptor(currentClass, lineIdx, useDk);
+  // `new Base(args) {` opening an inlined anonymous body: the class built
+  // here is the anonymous one that owns the next line, not Base.
+  const line = codeLineCache[lineIdx] || "", next = ownerAt(lineIdx + 1);
+  const lastNew = [...line.matchAll(/\bnew\s+([A-Za-z_$][\w$.]*)\s*\(/g)].pop();
+  if (/\{\s*$/.test(line) && next !== ownerAt(lineIdx) && lastNew &&
+      lastNew[1].split(".").pop() === name &&
+      !(codeLineOwners.owners.members && codeLineOwners.owners.members.has(next))) {
+    return _navigateAfterClassCheck(next, name);
+  }
+  const callerDesc = findEnclosingMethodDescriptor(ownerAt(lineIdx), lineIdx, useDk);
   if (!callerDesc) {
     flashToast("'" + name + "' constructor target not resolvable");
     return;
@@ -7078,14 +7373,21 @@ $("#code").addEventListener("click", (e) => {
   //      ClassName(args) → callers of <init> popup   (declaration header)
   //      name( header    → callers popup
   //      name( call site → callee jump (via the enclosing method's invokes)
+  // The class the clicked line belongs to — a member class rendered inside
+  // the open one, or an anonymous class inlined into it, owns its own lines.
+  const own = word ? ownerAt(word.idx) : currentClass;
   if (word && !IS_KW(word.name) && /^\s*\(/.test(word.line.slice(word.end))) {
     const nm = word.name, at = word.start;
     e.stopPropagation();
     if (isNewCtorContext(word.line, at, nm.length)) navigateToConstructor(nm, word.idx, eventAnchor(e));
-    else if (isCtorDeclaration(word.line, nm, at, currentClass)) showCallersFor(currentClass, "<init>", eventAnchor(e));
+    else if (isCtorDeclaration(word.line, nm, at, own)) showCallersFor(own, "<init>", eventAnchor(e));
     // Engine queries need the ORIGINAL name — the clicked header may show a rename.
-    else if (isMethodDeclaration(word.line, nm)) showCallersFor(currentClass, origMember(currentClass, "m", nm) || nm, eventAnchor(e));
-    else navigateToCalleeMethod(currentClass, nm, word.line, word.idx, eventAnchor(e));
+    else if (isMethodDeclaration(word.line, nm)) showCallersFor(own, origMember(own, "m", nm) || nm, eventAnchor(e));
+    else {
+      // `Outer.this.m(` may show the outer's renamed method — engine needs the original.
+      const oc = outerThisClassAt(word.line, at);
+      navigateToCalleeMethod(own, (oc && origMember(oc, "m", nm)) || nm, word.line, word.idx, eventAnchor(e));
+    }
     return;
   }
   // ── field dispatch (span-independent) ─────────────────────────────────────
@@ -7096,15 +7398,17 @@ $("#code").addEventListener("click", (e) => {
       !/^\s*\(/.test(word.line.slice(word.end)) &&
       !e.target.closest(".tk-typ, .tk-str, .tk-ann")) {
     // Engine lookups need the ORIGINAL field name; the view shows the rename.
-    const dexFieldNm = origMember(currentClass, "f", word.name) || word.name;
+    // `Outer.this.f` in a nested / inlined body names the outer class's field.
+    const fieldCls = outerThisClassAt(word.line, word.start) || own;
+    const dexFieldNm = origMember(fieldCls, "f", word.name) || word.name;
     if (isFieldDeclLine(word.line, word.name)) {
       e.stopPropagation();
-      showFieldXrefFor(currentClass, dexFieldNm, eventAnchor(e));
+      showFieldXrefFor(own, dexFieldNm, eventAnchor(e));
       return;
     }
     if (findEnclosingMethodName(word.idx)) {
       e.stopPropagation();
-      navigateToFieldDeclFromUsage(currentClass, word.idx, dexFieldNm, eventAnchor(e));
+      navigateToFieldDeclFromUsage(own, word.idx, dexFieldNm, eventAnchor(e));
       return;
     }
   }
@@ -7135,9 +7439,9 @@ $("#code").addEventListener("click", (e) => {
         navigateToConstructor(tokenText, info.idx, typT);
         return;
       }
-      if (isCtorDeclaration(info.line, tokenText, tokenIdx, currentClass)) {
+      if (isCtorDeclaration(info.line, tokenText, tokenIdx, ownerAt(info.idx))) {
         e.stopPropagation();
-        showCallersFor(currentClass, "<init>", typT);
+        showCallersFor(ownerAt(info.idx), "<init>", typT);
         return;
       }
       tokenIdx = info.line.indexOf(tokenText, tokenIdx + 1);
@@ -7203,26 +7507,30 @@ function renameTargetAt(e) {
   const nm = word.name, line = word.line;
   const before = line.slice(0, word.start);
   const recv = before.match(/([A-Za-z_$][\w$.]*)\s*\.\s*$/);
-  const ownSite = !recv || recv[1] === "this" || recv[1] === displayDotted(currentClass);
+  // The line's own class (a member / inlined anonymous class owns its lines);
+  // `Outer.this.x` reaches the enclosing class's member.
+  const own = outerThisClassAt(line, word.start) || ownerAt(word.idx);
+  const ownSite = !recv || recv[1] === "this" || recv[1].endsWith(".this") ||
+    recv[1] === displayDotted(own) || recv[1] === displaySpelled(own);
   if (/^\s*\(/.test(line.slice(word.end))) {
     if (isNewCtorContext(line, word.start, nm.length)) {
       const r = resolveTypeDescriptor(line, nm, word.start, activeQueryDk());
       return typeof r === "string" ? { kind: "class", cls: r } : null;
     }
-    if (isCtorDeclaration(line, nm, word.start, currentClass))
-      return { kind: "class", cls: currentClass };
+    if (isCtorDeclaration(line, nm, word.start, own))
+      return { kind: "class", cls: own };
     if (!ownSite) return null;
-    const orig = origMember(currentClass, "m", nm) || nm;
-    return _memberExistsOn(currentClass, "m", orig)
-      ? { kind: "method", cls: currentClass, orig } : null;
+    const orig = origMember(own, "m", nm) || nm;
+    return _memberExistsOn(own, "m", orig)
+      ? { kind: "method", cls: own, orig } : null;
   }
   if (e.target.closest && e.target.closest(".tk-typ")) {
     const r = resolveTypeDescriptor(line, nm, word.start, activeQueryDk());
     return typeof r === "string" ? { kind: "class", cls: r } : null;
   }
   if (ownSite) {
-    const orig = origMember(currentClass, "f", nm) || nm;
-    if (_memberExistsOn(currentClass, "f", orig)) return { kind: "field", cls: currentClass, orig };
+    const orig = origMember(own, "f", nm) || nm;
+    if (_memberExistsOn(own, "f", orig)) return { kind: "field", cls: own, orig };
   }
   // Plain-large mode renders no spans — an uppercase token may still be a class.
   if (/^[A-Z]/.test(nm)) {
@@ -7724,6 +8032,18 @@ function selectClass(cls, el, hint) {
     const ms = (performance.now() - reqStart).toFixed(0);
     const text = java || "// (empty — external/abstract class)";
     rawCodeCache = text;
+    // The structure oracles live on the main thread's kit. A per-source tab
+    // decompiles that source's copy: when the aggregate's first-wins copy is
+    // another source's (a dump shadowing it), its oracles describe a different
+    // class body, so no line ownership is claimed there.
+    const qd = activeQueryDk();
+    let sameCopy = true;
+    if (sourceIdx >= 0) {
+      const win = dexInfo.find(d => d.dex_id === qd.locateClassDex(reqClass) && !d.isolatedOnly);
+      sameCopy = !!win && win.sourceIdx === sourceIdx;
+    }
+    try { codeLineOwners = sameCopy ? { cls: reqClass, owners: computeLineOwners(text, reqClass, qd) } : { cls: null, owners: [] }; }
+    catch (_) { codeLineOwners = { cls: null, owners: [] }; }
     commit();
     renderCode(applyRenames(text, reqClass));
     $("#vmeta").textContent = `${text.length} chars · ${ms}ms${dexNote}` +
@@ -7734,6 +8054,7 @@ function selectClass(cls, el, hint) {
     // err.message comes from the worker's describeError — already a string.
     // describeError handles every other case defensively.
     rawCodeCache = "";
+    codeLineOwners = { cls: null, owners: [] };
     commit();
     renderCode("// decompile failed: " + describeError(err));
     $("#vmeta").textContent = "decompile failed" + dexNote;
@@ -7922,6 +8243,9 @@ function locateAndGlow(hint) {
   // occurrence (1-based, default 1): skip the first (occurrence-1) matches so
   // the caller popup's "× N of M" rows each glow their own call site.
   const occurrence = Math.max(1, hint.occurrence || 1);
+  // Hints name the open class's own members; a member class rendered inside
+  // it, or an inlined anonymous class, may declare the same names.
+  const own = (i) => ownerAt(i) === currentClass;
 
   // Simple-type params declared on a method-header line (null if it wraps).
   const declParams = (line, from) => {
@@ -7945,7 +8269,7 @@ function locateAndGlow(hint) {
     let arityHit = -1;
     for (let i = 0; i < lines.length; i++) {
       const li = lines[i].indexOf(name + "(");
-      if (li < 0 || !isMethodDeclaration(lines[i], name)) continue;
+      if (li < 0 || !own(i) || !isMethodDeclaration(lines[i], name)) continue;
       const got = declParams(lines[i], li + name.length);
       if (!got || got.length !== want.length) continue;
       if (arityHit < 0) arityHit = i;
@@ -7962,7 +8286,7 @@ function locateAndGlow(hint) {
     let scopeLine = -1;
     if (scp && !scp.startsWith("<")) {                    // skip <init>/<clinit>
       if (scopeProto) scopeLine = findDecl(scp, scopeProto);
-      if (scopeLine < 0) scopeLine = lines.findIndex(l => l.includes(scp + "("));
+      if (scopeLine < 0) scopeLine = lines.findIndex((l, i) => own(i) && l.includes(scp + "("));
     }
     let hit = -1;
     // Overload-precise target: land on the declaration of `ndl` matching `proto`.
@@ -7971,12 +8295,12 @@ function locateAndGlow(hint) {
     // wraps lines, or generics/arrays defeat the simple-type compare. Land on ANY
     // declaration of `ndl` before the plain-text fallback below, which would
     // otherwise wrongly hit a CALL site in some other method.
-    if (hit < 0 && ndl && proto) hit = lines.findIndex(l => isMethodDeclaration(l, ndl));
+    if (hit < 0 && ndl && proto) hit = lines.findIndex((l, i) => own(i) && isMethodDeclaration(l, ndl));
     if (hit < 0 && ndl) {
       if (scopeLine >= 0) {
         let skip = occurrence - 1;
         for (let i = scopeLine + 1; i < lines.length; i++) {
-          if (!lines[i].includes(ndl)) continue;
+          if (!own(i) || !lines[i].includes(ndl)) continue;
           if (skip-- > 0) continue;
           hit = i; break;
         }
@@ -7984,7 +8308,7 @@ function locateAndGlow(hint) {
       if (hit < 0) {
         let skip = occurrence - 1;
         for (let i = 0; i < lines.length; i++) {
-          if (!lines[i].includes(ndl)) continue;
+          if (!own(i) || !lines[i].includes(ndl)) continue;
           if (skip-- > 0) continue;
           hit = i; break;
         }

@@ -14,7 +14,7 @@ import {
   loadApk, addDump, vecToArray, describeError,
 } from "./engine.mjs";
 import {
-  descToJava, setRenames, clearRenames, renameCount,
+  descToJava, setRenames, clearRenames, renameCount, setEngine,
   displayClassDesc, displayDesc, origDottedToDesc, applyRenames,
   computePerms, computeComponents, computeCaps,
 } from "./ported.mjs";
@@ -57,8 +57,14 @@ function resolveClassDesc(input) {
   const dotted = (input.startsWith("L") && input.endsWith(";")) ? descToJava(input) : input;
   const o = origDottedToDesc(dotted);
   if (o && classes.includes(o)) return o;
-  const asDesc = "L" + dotted.replace(/\./g, "/") + ";";
-  if (classes.includes(asDesc)) return asDesc;
+  // A member class reads `a.b.Outer.Inner` in decompiled text (dexllm#127):
+  // a trailing dot may stand for `$`.
+  const parts = dotted.split(".");
+  for (let k = parts.length; k >= 1; k--) {
+    const asDesc = "L" + parts.slice(0, k).join("/") +
+      (k < parts.length ? "$" + parts.slice(k).join("$") : "") + ";";
+    if (classes.includes(asDesc)) return asDesc;
+  }
   throw new Error("class not found: " + input);
 }
 
@@ -175,7 +181,7 @@ server.registerTool("load_renames", {
     "display names. Replaces any previously loaded renames.",
   inputSchema: { path: z.string().describe("path to the exported renames JSON") },
 }, wrap(async ({ path }) => {
-  requireDk();
+  setEngine(requireDk());      // the reverse map also keys the engine's member spelling
   const o = JSON.parse(fs.readFileSync(path, "utf8"));
   setRenames(o);
   return jsonResult({
@@ -224,7 +230,7 @@ server.registerTool("decompile_class", {
   if (session.decompiled?.cls !== cls) {
     session.decompiled = { cls, text: dk.decompileClassJava(cls) };
   }
-  const lines = applyRenames(session.decompiled.text, cls).split("\n");
+  const lines = applyRenames(session.decompiled.text, cls, dk).split("\n");
   const from = Math.min(start_line - 1, Math.max(lines.length - 1, 0));
   const win = lines.slice(from, from + max_lines);
   const meta = {

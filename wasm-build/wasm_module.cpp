@@ -283,6 +283,58 @@ public:
         return obj;
     }
 
+    // dexllm#127/#128/#129 — decompileClassJava's text is no longer one class:
+    // proven member classes are rendered inside their outer, and an anonymous
+    // class constructed at exactly one site is written there. These expose the
+    // engine's own oracles so the viewer can tell which class a line belongs
+    // to, and spell a descriptor exactly as the text does.
+    std::string javaClassName(const std::string& desc) const {
+        auto& src = const_cast<dexkit::ext::DexKitExt&>(ext_).GetCodeSource();
+        dexkit::dad::ScopedMemberClassNames names(
+            [&src](std::string_view d) { return src.MemberClass(d); });
+        return dexkit::dad::GetType(desc);
+    }
+
+    val nestedMemberClasses(const std::string& outer) const {
+        auto& src = const_cast<dexkit::ext::DexKitExt&>(ext_).GetCodeSource();
+        val arr = val::array();
+        std::size_t i = 0;
+        for (const auto& m : src.NestedMemberClasses(outer)) {
+            val o = val::object();
+            o.set("descriptor", m.descriptor);
+            o.set("name", m.name);
+            o.set("flags", static_cast<double>(m.access_flags));
+            arr.set(i++, o);
+        }
+        return arr;
+    }
+
+    // Every class under `outer`'s `$` prefix that is written inline at its one
+    // construction site, with that site — the caller matches each against the
+    // class (`site`'s owner) it is rendered inside.
+    val inlinedAnonymousClasses(const std::string& outer) const {
+        val arr = val::array();
+        if (outer.size() < 3 || outer.back() != ';') return arr;
+        if (sorted_classes_.empty()) {
+            sorted_classes_ = ext_.ListClasses();
+            std::sort(sorted_classes_.begin(), sorted_classes_.end());
+        }
+        const std::string prefix = outer.substr(0, outer.size() - 1) + "$";
+        auto& src = const_cast<dexkit::ext::DexKitExt&>(ext_).GetCodeSource();
+        std::size_t i = 0;
+        for (auto it = std::lower_bound(sorted_classes_.begin(), sorted_classes_.end(), prefix);
+             it != sorted_classes_.end() && it->compare(0, prefix.size(), prefix) == 0; ++it) {
+            auto info = src.AnonymousClass(*it);
+            if (!info) continue;
+            val o = val::object();
+            o.set("descriptor", info->descriptor);
+            o.set("base", info->base);
+            o.set("site", info->site);
+            arr.set(i++, o);
+        }
+        return arr;
+    }
+
     // VALUE strings only — `const-string` operands + static-field VALUE_STRING
     // initializers (MUTF-8 → UTF-8 in DexKitExt). The old whole-pool
     // `list_strings()` was removed upstream; only IOC used it and identifier
@@ -912,6 +964,8 @@ public:
     }
 
 private:
+    mutable std::vector<std::string> sorted_classes_;  // inlinedAnonymousClasses
+
     // GetFieldDescriptor is private in DexItem; rebuild from the public
     // GetReader/GetTypeNames/GetStrings accessors — same join dex_item.cpp's
     // GetFieldDescriptor does (`Lcls;->name:Type`).
@@ -977,6 +1031,9 @@ EMSCRIPTEN_BINDINGS(dexllm_wasm) {
         .function("decompileClassJava",    &WasmDexKit::decompileClassJava)
         .function("decompileMethodJava",   &WasmDexKit::decompileMethodJava)
         .function("decompileMethodJavaWithPc", &WasmDexKit::decompileMethodJavaWithPc)
+        .function("javaClassName",         &WasmDexKit::javaClassName)
+        .function("nestedMemberClasses",   &WasmDexKit::nestedMemberClasses)
+        .function("inlinedAnonymousClasses", &WasmDexKit::inlinedAnonymousClasses)
         .function("renderMethodSmali",     &WasmDexKit::renderMethodSmali)
         .function("listValueStrings",      &WasmDexKit::listValueStrings)
         .function("listExternalTypeRefs",  &WasmDexKit::listExternalTypeRefs)
