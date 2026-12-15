@@ -46,7 +46,7 @@ the biggest fetch in parallel with the rest of the document instead of after
 
 ```html
 <script>
-window.__DEXLLM_BUILD = "afd74fd-2";
+window.__DEXLLM_BUILD = "2fe44ea-1";
 { const l = document.createElement("link");
   l.rel = "preload"; l.as = "fetch"; l.crossOrigin = "anonymous";
   l.href = "dexllm.wasm?v=" + window.__DEXLLM_BUILD;
@@ -278,7 +278,10 @@ nothing. Measured on 300 corrupted-but-structurally-valid dexes, lenient loaded
 unverified instruction streams, which the reader paths are already written for
 (the bounds guards in `dex_item.cpp` / `dataflow.cpp`); a malformed body fails
 that one method instead of the load. The `verified ✓` status pill therefore means
-the structural bar, and its tooltip says so.
+the structural bar, and its tooltip says so. Lenient also accepts a post-build
+string edit that ART rejects — an unsorted string table whose identifier strings
+stay content-unique (dexllm#112, relaxed in v0.37) and a stale `utf16_size`
+(v0.37) — and records each in that dex's `art_deviations`.
 | `dexCount()` | Number of dexes in the kit. |
 | `extractDexBytes(dexId)` | Pull one dex's raw bytes out (feeds Isolated-mode per-dex kits). |
 | `listClasses()` / `listClassesInDex()` | Populate the sidebar class list. |
